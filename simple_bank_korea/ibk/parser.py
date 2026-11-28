@@ -30,6 +30,16 @@ from .models import KST, Transaction
 
 
 @dataclass(frozen=True)
+class RealGridPage:
+    """Observed accessibility window, separate from server pagination."""
+
+    row_indices: tuple[int, ...]
+    previous_enabled: bool
+    next_enabled: bool
+    terminal_empty: bool
+
+
+@dataclass(frozen=True)
 class ParsedPage:
     transactions: tuple[Transaction, ...]
     current_balance: int | None = None
@@ -39,6 +49,7 @@ class ParsedPage:
     account_number: str | None = None
     period_start: date | None = None
     period_end: date | None = None
+    realgrid: RealGridPage | None = None
 
 
 _MAX_HTML_SIZE = 4 * 1024 * 1024
@@ -333,6 +344,136 @@ def _parse_rows(rows: list[_Node], header_index: int, roles: dict[str, int], out
     return tuple(transactions), empty
 
 
+def _realgrid_context(table: _Node) -> bool:
+    """Recognize the bank's canvas fallback by its result-area ancestry."""
+    ancestors = list(_ancestors(table.parent))
+    canvas = next((index for index, node in enumerate(ancestors) if node.tag == "canvas"), None)
+    grid = next((index for index, node in enumerate(ancestors) if node.attrs.get("id") == "grid_area"), None)
+    result = next((index for index, node in enumerate(ancestors) if node.attrs.get("id") == "result_area"), None)
+    return canvas is not None and grid is not None and result is not None and canvas < grid < result
+
+
+def _realgrid_summary(row: _Node, header: list[_Node], roles: dict[str, int]) -> bool:
+    """Only the public IBK footer shape is skipped, never arbitrary no-id rows."""
+    cells = _cells(row)
+    auxiliary = {"순번", "행상태", "선택"}
+    prefix = 0
+    while prefix < len(header) and _compact(_text(header[prefix])) in auxiliary:
+        prefix += 1
+    if roles["date"] != prefix or not cells:
+        return False
+    if any((cell.attrs.get("rowspan") or "1") != "1" for cell in cells):
+        return False
+    if prefix:
+        if (_compact(_text(cells[0])) != "합계행"
+                or (cells[0].attrs.get("colspan") or "1") != str(prefix)):
+            return False
+        rest = cells[1:]
+        values = [""] * prefix + [_text(cell) for cell in rest]
+    else:
+        rest = cells
+        values = [_text(cell) for cell in rest]
+    if len(values) != len(header) or any((cell.attrs.get("colspan") or "1") != "1" for cell in rest):
+        return False
+    if _compact(values[roles["date"]]) != "소계금액":
+        return False
+    money_columns = {roles[name] for name in ("deposit", "withdrawal") if name in roles}
+    for index, value in enumerate(values):
+        if index == roles["date"] or not value:
+            continue
+        if index not in money_columns:
+            return False
+        try:
+            _money(value)
+        except ParseError:
+            return False
+    return True
+
+
+def _realgrid_rows(table: _Node, rows: list[_Node], header_index: int,
+                   roles: dict[str, int]) -> tuple[list[_Node], RealGridPage]:
+    """Validate the public ShadowDom table, including its non-transaction rows."""
+    def invalid() -> ParseError:
+        return ParseError("RealGrid 접근성 표의 구조를 확인할 수 없습니다.")
+
+    grid = next(node for node in _ancestors(table.parent) if node.attrs.get("id") == "grid_area")
+    canvases = [node for node in _walk(grid) if node.tag == "canvas"]
+    if (len(canvases) != 1
+            or [node for node in _walk(canvases[0]) if node.tag == "table"] != [table]):
+        raise invalid()
+    sections = {}
+    for name in ("thead", "tbody", "tfoot"):
+        found = [part for part in table.parts
+                 if isinstance(part, _Node) and part.tag == name and not _hidden(part)]
+        if len(found) != 1:
+            raise invalid()
+        sections[name] = found[0]
+    header_rows = [node for node in _walk(sections["thead"]) if node.tag == "tr"]
+    footer_rows = [node for node in _walk(sections["tfoot"]) if node.tag == "tr"]
+    body_rows = [node for node in _walk(sections["tbody"]) if node.tag == "tr"]
+    if (header_index != 0 or header_rows != [rows[0]] or len(footer_rows) != 1
+            or rows != header_rows + body_rows + footer_rows):
+        raise invalid()
+    footer_cells = _cells(footer_rows[0])
+    buttons = [node for node in _walk(sections["tfoot"]) if node.tag == "button"]
+    if (len(footer_cells) != 1 or _text(footer_cells[0]) or len(buttons) != 2
+            or sorted(node.attrs.get("title") or "" for node in buttons) != ["next page", "prev page"]):
+        raise ParseError("RealGrid 접근성 표의 페이지 버튼을 확인할 수 없습니다.")
+    previous = next(node for node in buttons if node.attrs.get("title") == "prev page")
+    following = next(node for node in buttons if node.attrs.get("title") == "next page")
+    previous_enabled, next_enabled = not _disabled(previous), not _disabled(following)
+    header = _cells(rows[0])
+    indicator_columns = [index for index, cell in enumerate(header) if _compact(_text(cell)) == "순번"]
+    if len(indicator_columns) > 1:
+        raise invalid()
+    indices: list[int] = []
+    data_rows: list[_Node] = []
+    summary_seen = False
+    terminal_empty = False
+    for row in body_rows:
+        identifier = row.attrs.get("id")
+        if identifier is not None:
+            if (not re.fullmatch(r"0|[1-9][0-9]{0,5}", identifier)
+                    or int(identifier) > 100_000 or summary_seen or terminal_empty):
+                raise ParseError("RealGrid 접근성 표의 행 순번을 확인할 수 없습니다.")
+            index = int(identifier)
+            if indices and index != indices[-1] + 1:
+                raise ParseError("RealGrid 접근성 표의 행 순번을 확인할 수 없습니다.")
+            cells = _cells(row)
+            if len(cells) != len(header):
+                raise invalid()
+            indicator_cells = [position for position, cell in enumerate(cells)
+                               if cell.attrs.get("id") == "indicator"]
+            if indicator_cells != indicator_columns:
+                raise ParseError("RealGrid 접근성 표의 행 순번을 확인할 수 없습니다.")
+            if indicator_columns:
+                indicator = cells[indicator_columns[0]]
+                if _compact(_text(indicator)) != f"{index + 1}행":
+                    raise ParseError("RealGrid 접근성 표의 행 순번을 확인할 수 없습니다.")
+            indices.append(index)
+            data_rows.append(row)
+        else:
+            cells = _cells(row)
+            is_empty = (len(cells) == 1
+                        and (cells[0].attrs.get("colspan") or "1") == str(len(header))
+                        and (cells[0].attrs.get("rowspan") or "1") == "1"
+                        and _compact(_text(cells[0])) == "데이터가존재하지않습니다.")
+            if is_empty:
+                if data_rows or summary_seen or terminal_empty or next_enabled:
+                    raise invalid()
+                terminal_empty = True
+            elif (data_rows and not summary_seen and not terminal_empty
+                  and _realgrid_summary(row, header, roles)):
+                summary_seen = True
+            else:
+                raise invalid()
+    if not data_rows and not terminal_empty:
+        raise invalid()
+    if indices and previous_enabled != (indices[0] > 0):
+        raise ParseError("RealGrid 접근성 표의 페이지 상태와 행 순번이 일치하지 않습니다.")
+    return [rows[0], *data_rows], RealGridPage(tuple(indices), previous_enabled, next_enabled, terminal_empty)
+
+
 _META_LABELS = {
     "계좌번호": "account_number",
     "현재잔액": "current_balance",
@@ -451,17 +592,27 @@ def parse_page(html: str) -> ParsedPage:
     outside_empty = any(_empty_message(value) for value, _ in texts)
     if len(tables) > 1:
         raise ParseError("여러 거래내역 표를 하나의 결과로 확정할 수 없습니다.")
+    realgrid = None
     if tables:
-        _, rows, header_index, roles = tables[0]
-        transactions, empty = _parse_rows(rows, header_index, roles, outside_empty)
+        table, rows, header_index, roles = tables[0]
+        if _realgrid_context(table):
+            rows, realgrid = _realgrid_rows(table, rows, header_index, roles)
+            if realgrid.terminal_empty:
+                transactions, empty = (), not realgrid.previous_enabled
+            else:
+                transactions, empty = _parse_rows(rows, 0, roles, outside_empty)
+        else:
+            transactions, empty = _parse_rows(rows, header_index, roles, outside_empty)
     else:
         raise ParseError("지원하는 거래내역 결과를 찾을 수 없습니다.")
     metadata = _metadata(document.root, excluded, texts)
     count = metadata.get("total_count")
     has_more = _has_more(document.root, excluded)
     if isinstance(count, int):
-        if count < len(transactions) or (empty and count != 0):
+        if (count < len(transactions) or (empty and count != 0)
+                or (realgrid is not None and realgrid.terminal_empty and realgrid.previous_enabled and count == 0)):
             raise IncompleteResult("총 거래 건수와 수집 결과가 일치하지 않습니다.")
     if empty and has_more:
         raise IncompleteResult("빈 결과의 조회 완료 여부를 확인할 수 없습니다.")
-    return ParsedPage(transactions=transactions, empty_confirmed=empty, has_more=has_more, **metadata)
+    return ParsedPage(transactions=transactions, empty_confirmed=empty, has_more=has_more,
+                      realgrid=realgrid, **metadata)

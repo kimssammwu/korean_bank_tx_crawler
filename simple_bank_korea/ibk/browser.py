@@ -473,13 +473,44 @@ def _result_snapshot(driver) -> tuple[str, dict]:
     snapshot = driver.execute_script("""
       const visible = e => !!(e.getClientRects().length) &&
         getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+      const cssShown = e => {
+        for (let node = e; node && node.nodeType === 1; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (node.hidden || node.getAttribute('aria-hidden') === 'true' ||
+              style.display === 'none' || style.visibility === 'hidden') return false;
+        }
+        return true;
+      };
       const shown = selector => Array.from(document.querySelectorAll(selector)).filter(visible);
       const bounded = count => Math.min(100000, count);
+      const label = button => (button.getAttribute('aria-label') || button.getAttribute('title') ||
+        button.textContent || '').trim().toLowerCase();
       const canvases = shown('canvas');
       const fallbackTables = canvases.flatMap(canvas => Array.from(canvas.querySelectorAll('table')));
       const nextButtons = fallbackTables.flatMap(table => Array.from(table.querySelectorAll('tfoot button')))
-        .filter(button => (button.getAttribute('aria-label') || button.getAttribute('title') ||
-          button.textContent || '').trim().toLowerCase() === 'next page');
+        .filter(button => label(button) === 'next page');
+      // Only the known result grid's accessibility table bypasses the layout
+      // box filter. Other hidden tables and every form input stay excluded.
+      const preserve = new Set();
+      const gridCanvases = shown('#result_area #grid_area canvas').filter(cssShown);
+      if (gridCanvases.length === 1) {
+        for (const table of gridCanvases[0].querySelectorAll('table')) {
+          const buttons = Array.from(table.querySelectorAll('tfoot button'));
+          if (buttons.length === 2 && buttons.filter(b => label(b) === 'prev page').length === 1 &&
+              buttons.filter(b => label(b) === 'next page').length === 1) {
+            preserve.add(table);
+            for (const child of table.querySelectorAll('*')) preserve.add(child);
+          }
+        }
+      }
+      const one = selector => {
+        const elements = document.querySelectorAll(selector);
+        return elements.length === 1 ? elements[0] : null;
+      };
+      const result = one('#result_area');
+      const form = result && result.closest('form');
+      const query = one('#btn_def'), continuation = one('#btn_def2');
+      const loading = shown('.loading').length > 0;
       const view = {
         result_visible: shown('#result_area').length > 0,
         grid_visible: shown('#grid_area').length > 0,
@@ -490,14 +521,26 @@ def _result_snapshot(driver) -> tuple[str, dict]:
         canvas_table_count: bounded(fallbackTables.length),
         canvas_row_count: bounded(fallbackTables.reduce((count, table) => count + table.querySelectorAll('tbody tr').length, 0)),
         canvas_next_present: nextButtons.length > 0,
-        canvas_next_enabled: nextButtons.some(button => !button.disabled && button.getAttribute('aria-disabled') !== 'true')
+        canvas_next_enabled: nextButtons.some(button => !button.disabled && button.getAttribute('aria-disabled') !== 'true'),
+        query_ready: !!query && visible(query) && cssShown(query) && !loading,
+        continuation_ready: !!continuation && cssShown(continuation) && !loading
       };
+      // These two named pagination controls contain no credentials. Never read
+      // arbitrary form values, the continuation token, or a grid provider.
+      const more = one('input#W_SRVR_DATA_DLPR_EN[type="hidden"]');
+      if (form && more && more.form === form && (more.value === 'Y' || more.value === 'N')) {
+        view.server_has_more = more.value === 'Y';
+      }
+      const pageIndex = one('input#pageIndex[type="hidden"]');
+      if (form && pageIndex && pageIndex.form === form && /^[1-9][0-9]{0,5}$/.test(pageIndex.value) &&
+          Number(pageIndex.value) <= 100000) view.server_page = Number(pageIndex.value);
       const clone = document.body.cloneNode(true);
       const original = Array.from(document.body.querySelectorAll('*'));
       const copied = Array.from(clone.querySelectorAll('*'));
       const omit = new Set(['INPUT','SELECT','TEXTAREA','SCRIPT','STYLE','IFRAME','FRAME','OBJECT','EMBED']);
       for (let i = original.length - 1; i >= 0; i--) {
-        if (omit.has(original[i].tagName) || !visible(original[i])) copied[i].remove();
+        if (omit.has(original[i].tagName) ||
+            (!visible(original[i]) && !(preserve.has(original[i]) && cssShown(original[i])))) copied[i].remove();
       }
       return {html: clone.outerHTML, view};
     """)
@@ -522,7 +565,8 @@ def _signature(page) -> tuple:
 
 
 def _read_result(driver, credentials: Credentials, start: date, end: date,
-                 timeout: float, previous: tuple | None = None):
+                 timeout: float, previous: tuple | None = None, *, with_view: bool = False,
+                 previous_grid: tuple[int, ...] | None = None):
     from .parser import parse_page
     deadline = time.monotonic() + timeout
     last_error = None
@@ -539,8 +583,15 @@ def _read_result(driver, credentials: Credentials, start: date, end: date,
                 page = parse_page(html)
             with _browser_step(driver, "result.context"):
                 validate_page_context(page, credentials, start, end)
-            if previous is None or _signature(page) != previous:
-                return page
+            with _browser_step(driver, "result.completion"):
+                if page.realgrid is not None:
+                    _require_realgrid_ready(page, result_view)
+                elif previous_grid is not None:
+                    raise IncompleteResult("거래내역 접근성 표의 구조가 조회 도중 변경됐습니다.")
+            changed = (page.realgrid.row_indices != previous_grid if previous_grid is not None
+                       else previous is None or _signature(page) != previous)
+            if changed:
+                return (page, result_view) if with_view else page
             # A valid but unchanged page supersedes an earlier transient parse
             # failure. The eventual timeout must describe this current state.
             last_error = None
@@ -553,6 +604,104 @@ def _read_result(driver, credentials: Credentials, start: date, end: date,
     error = IncompleteResult("조회 결과 또는 페이지 변경을 확인하지 못했습니다.", stage="result.wait")
     error._result_view = last_view
     raise error
+
+
+def _require_realgrid_ready(page, view: dict) -> None:
+    if view.get("query_ready") is not True or view.get("continuation_ready") is not True:
+        raise IncompleteResult("거래내역 화면의 로딩 완료를 확인하지 못했습니다.")
+    if view.get("notice_visible") is True:
+        raise BankNotice("거래내역 결과에 은행 안내가 표시됐습니다.")
+    if view.get("server_has_more") is True or page.has_more:
+        raise IncompleteResult("은행 서버에 추가 거래내역이 남아 있어 전체 수집을 완료하지 못했습니다.")
+    if view.get("server_has_more") is not False or view.get("server_page") != 1:
+        raise IncompleteResult("은행 서버의 거래내역 조회 완료 상태를 확인하지 못했습니다.")
+
+
+def _click_realgrid_page(driver, page, direction: str = "next") -> None:
+    """Invoke one local accessibility pager event, without a form submission."""
+    if direction not in {"next", "prev"} or page.realgrid is None:
+        raise IncompleteResult("거래내역 접근성 표의 페이지 버튼을 확인하지 못했습니다.")
+    state = page.realgrid
+    enabled = state.next_enabled if direction == "next" else state.previous_enabled
+    if not enabled:
+        raise IncompleteResult("거래내역 접근성 표의 페이지 버튼을 확인하지 못했습니다.")
+    clicked = driver.execute_script("""
+      const expected = arguments[0], direction = arguments[1];
+      const visible = e => !!e.getClientRects().length && getComputedStyle(e).display !== 'none' &&
+        getComputedStyle(e).visibility !== 'hidden';
+      const canvases = Array.from(document.querySelectorAll('#result_area #grid_area canvas')).filter(visible);
+      if (canvases.length !== 1) return false;
+      const tables = canvases[0].querySelectorAll('table');
+      if (tables.length !== 1) return false;
+      const table = tables[0];
+      const ids = Array.from(table.querySelectorAll('tbody > tr'))
+        .filter(row => /^[0-9]+$/.test(row.id)).map(row => Number(row.id));
+      if (ids.length !== expected.length || ids.some((id, index) => id !== expected[index])) return false;
+      const label = button => (button.getAttribute('aria-label') || button.getAttribute('title') ||
+        button.textContent || '').trim().toLowerCase();
+      const buttons = Array.from(table.querySelectorAll('tfoot button'));
+      if (buttons.length !== 2 || buttons.filter(b => label(b) === 'prev page').length !== 1 ||
+          buttons.filter(b => label(b) === 'next page').length !== 1) return false;
+      const button = buttons.find(b => label(b) === direction + ' page');
+      if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+      // Legacy buttons have no type and are inside a form. Cancel only their
+      // default form-submit action; the normal grid click handler still runs.
+      const cancelDefault = event => event.preventDefault();
+      button.addEventListener('click', cancelDefault, {capture: true, once: true});
+      try { button.click(); }
+      finally { button.removeEventListener('click', cancelDefault, true); }
+      return true;
+    """, list(state.row_indices), direction)
+    if clicked is not True:
+        raise IncompleteResult("거래내역 접근성 표가 변경되어 페이지 이동을 중단했습니다.")
+
+
+def _collect_realgrid(driver, credentials: Credentials, start: date, end: date, page, view: dict,
+                      *, timeout: float, max_pages: int) -> Snapshot:
+    """Enumerate every DOM row from zero to the verified local/server end."""
+    first = page
+    rows = []
+    pages_read = 0
+
+    def incomplete(message):
+        error = IncompleteResult(message, stage="result.completion")
+        error._result_view = view
+        return error
+
+    while True:
+        pages_read += 1
+        state = page.realgrid
+        if state is None:
+            raise incomplete("거래내역 접근성 표의 구조가 조회 도중 변경됐습니다.")
+        _require_realgrid_ready(page, view)
+        if state.previous_enabled != bool(rows):
+            raise incomplete("거래내역 접근성 표의 처음부터 수집했는지 확인하지 못했습니다.")
+        if (page.account_number, page.period_start, page.period_end, page.current_balance, page.total_count) != (
+                first.account_number, first.period_start, first.period_end, first.current_balance, first.total_count):
+            raise incomplete("거래내역의 계좌·기간·잔액 또는 총건수가 수집 도중 변경됐습니다.")
+        indices = state.row_indices
+        if indices != tuple(range(len(rows), len(rows) + len(page.transactions))):
+            raise incomplete("거래내역 접근성 표의 행 번호가 연속되지 않습니다.")
+        if not indices and (not state.terminal_empty or state.next_enabled):
+            raise incomplete("거래내역 접근성 표의 마지막 페이지를 확인하지 못했습니다.")
+        rows.extend(page.transactions)
+        if not state.next_enabled:
+            if first.total_count is not None and first.total_count != len(rows):
+                raise incomplete("총 거래 건수와 수집 결과가 일치하지 않습니다.")
+            # The count is established by contiguous DOM row indices, the first
+            # and last local boundaries, and the server's explicit no-more flag.
+            return validate_snapshot(Snapshot(
+                alias=credentials.alias, start=start, end=end, observed_at=datetime.now(KST),
+                transactions=tuple(replace(row, source_index=i) for i, row in enumerate(rows)),
+                current_balance=first.current_balance, complete=True,
+                empty_confirmed=not rows and first.empty_confirmed, expected_count=len(rows)))
+        if pages_read >= max_pages:
+            raise incomplete("페이지 수 제한에 도달해 전체 수집을 완료하지 못했습니다.")
+        with _browser_step(driver, "pagination.realgrid.click"):
+            _click_realgrid_page(driver, page)
+        with _browser_step(driver, "pagination.realgrid.read"):
+            page, view = _read_result(driver, credentials, start, end, timeout,
+                                      with_view=True, previous_grid=indices)
 
 
 def _next_page(driver) -> None:
@@ -625,7 +774,10 @@ def _collect(driver, credentials: Credentials, start: date, end: date, *,
         with _browser_step(driver, "submission"):
             with _browser_step(driver, "submission.click"):
                 buttons[0].click()  # Exactly one authentication submission per invocation.
-            page = _read_result(driver, credentials, start, end, timeout)
+            page, view = _read_result(driver, credentials, start, end, timeout, with_view=True)
+            if page.realgrid is not None:
+                return _collect_realgrid(driver, credentials, start, end, page, view,
+                                         timeout=timeout, max_pages=max_pages)
     except AuthenticationError as error:
         error.stage = "submission"
         raise

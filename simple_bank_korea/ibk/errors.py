@@ -245,12 +245,27 @@ _QUERY_FAILURES = {
     "html_structure_invalid": ("parse_failed", "은행 응답의 HTML 구조를 확인할 수 없습니다."),
     "ambiguous_transaction_tables": ("parse_failed", "여러 거래내역 표를 하나의 결과로 확정할 수 없습니다."),
     "unsupported_result": ("parse_failed", "지원하는 거래내역 결과를 찾을 수 없습니다."),
+    "grid_layout_invalid": ("parse_failed", "RealGrid 접근성 표의 구조를 확인할 수 없습니다."),
+    "grid_pager_invalid": ("parse_failed", "RealGrid 접근성 표의 페이지 버튼을 확인할 수 없습니다."),
+    "grid_row_indices_invalid": ("parse_failed", "RealGrid 접근성 표의 행 순번을 확인할 수 없습니다."),
+    "grid_page_state_invalid": ("parse_failed", "RealGrid 접근성 표의 페이지 상태와 행 순번이 일치하지 않습니다."),
     "total_count_mismatch": ("incomplete", "총 거래 건수와 수집 결과가 일치하지 않습니다."),
     "empty_result_incomplete": ("incomplete", "빈 결과의 조회 완료 여부를 확인할 수 없습니다."),
     "account_missing": ("incomplete", "결과의 계좌번호를 확인하지 못했습니다."),
     "account_mismatch": ("incomplete", "조회 결과의 계좌번호를 정확히 대조하지 못했습니다."),
     "period_mismatch": ("incomplete", "결과에 표시된 조회기간이 요청 기간과 일치하지 않습니다."),
     "result_timeout": ("incomplete", "조회 결과 또는 페이지 변경을 확인하지 못했습니다."),
+    "grid_changed": ("incomplete", "거래내역 접근성 표의 구조가 조회 도중 변경됐습니다."),
+    "result_loading": ("incomplete", "거래내역 화면의 로딩 완료를 확인하지 못했습니다."),
+    "server_more_remaining": ("incomplete", "은행 서버에 추가 거래내역이 남아 있어 전체 수집을 완료하지 못했습니다."),
+    "server_completion_unconfirmed": ("incomplete", "은행 서버의 거래내역 조회 완료 상태를 확인하지 못했습니다."),
+    "grid_start_unconfirmed": ("incomplete", "거래내역 접근성 표의 처음부터 수집했는지 확인하지 못했습니다."),
+    "result_metadata_changed": ("incomplete", "거래내역의 계좌·기간·잔액 또는 총건수가 수집 도중 변경됐습니다."),
+    "grid_rows_discontinuous": ("incomplete", "거래내역 접근성 표의 행 번호가 연속되지 않습니다."),
+    "grid_end_unconfirmed": ("incomplete", "거래내역 접근성 표의 마지막 페이지를 확인하지 못했습니다."),
+    "page_limit_reached": ("incomplete", "페이지 수 제한에 도달해 전체 수집을 완료하지 못했습니다."),
+    "grid_pager_unconfirmed": ("incomplete", "거래내역 접근성 표의 페이지 버튼을 확인하지 못했습니다."),
+    "grid_changed_before_click": ("incomplete", "거래내역 접근성 표가 변경되어 페이지 이동을 중단했습니다."),
     "security_installation_required": ("security_program_required", "은행 보안프로그램 설치가 요구됩니다."),
     "security_installation_redirect": ("security_program_required", "IBK 보안프로그램 설치 페이지로 이동했습니다."),
     "authentication_rejected": ("authentication_failed", "은행이 인증 오류를 반환했습니다."),
@@ -277,6 +292,7 @@ _QUERY_DEFAULT_REASONS = {
 }
 _QUERY_STAGES = frozenset({
     "submission.click", "result.read", "result.parse", "result.context", "result.wait", "unknown",
+    "result.completion", "pagination.realgrid.click", "pagination.realgrid.read",
 })
 
 
@@ -316,7 +332,8 @@ def _safe_result_view(value) -> dict:
     source = value if type(value) is dict else {}
     result = {}
     for name in ("result_visible", "grid_visible", "empty_visible", "notice_visible",
-                 "canvas_next_present", "canvas_next_enabled"):
+                 "canvas_next_present", "canvas_next_enabled", "query_ready",
+                 "continuation_ready", "server_has_more"):
         item = source.get(name)
         if type(item) is bool:
             result[name] = item
@@ -324,6 +341,9 @@ def _safe_result_view(value) -> dict:
         item = source.get(name)
         if type(item) is int and 0 <= item <= 100_000:
             result[name] = item
+    page = source.get("server_page")
+    if type(page) is int and 1 <= page <= 100_000:
+        result["server_page"] = page
     return result
 
 

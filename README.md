@@ -23,7 +23,7 @@ IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 �
 python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-현재 개발 버전은 `0.5.0a13`이며 Python 3.10 이상이 필요합니다.
+현재 개발 버전은 `0.5.0a14`이며 Python 3.10 이상이 필요합니다.
 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
@@ -327,6 +327,17 @@ uv run python -m simple_bank_korea.ibk diagnose-keypad \
 [제출 이후 원인 확인](docs/ibk.md#제출-이후-원인-확인)에 있습니다.
 동일 client의 인증 중지와 한 호출당 한 번의 제출은 유지합니다.
 
+`0.5.0a14`는 사용자 진단으로 확인된 **canvas 내부 RealGrid 표**를 읽습니다.
+표시된 결과 grid의 접근성 표만 보존하고, `tbody`의 합계 행을 거래에서 제외합니다.
+숫자 행 번호가 0부터 연속되는지 확인하며 내부 다음 페이지를 끝까지 읽으므로,
+내용이 같은 거래도 모두 유지하고 10건 단위의 마지막 빈 페이지를 전체 0건으로 오인하지 않습니다.
+계좌·기간 대조와 로딩 완료, 서버의 추가 내역 없음 상태도 함께 확인합니다.
+
+이 버전은 브라우저에 로드된 grid의 내부 페이지를 지원합니다. 은행 서버의 별도 `더보기`가
+남아 있으면 `server_more_remaining`으로 중단합니다. 해당 응답의 누적·교체 동작을 확인하기
+전에는 일부 거래를 전체 성공으로 반환하지 않습니다. 자세한 조건은
+[RealGrid 결과 수집](docs/ibk.md#realgrid-결과-수집)에 있습니다.
+
 상세 API·예외·검증 범위는 [기업은행 안내](docs/ibk.md)에 있습니다.
 실행 예제는 [examples/ibk_query.py](examples/ibk_query.py)이며,
 `--query`를 지정할 때만 인증정보를 입력받아 조회합니다. `--include-alert-text`는
@@ -397,6 +408,16 @@ python -m unittest discover -s tests_offline -v
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a14` — RealGrid 결과 표와 내부 페이지 수집
+
+- 표시된 결과 grid의 canvas 접근성 표를 보존해 `unsupported_result` 원인인 추출 누락 수정
+- 확인된 tbody 합계 행 제외, 숫자 행 순번·이전/다음 버튼 구조 검증
+- 첫 행부터 연속된 내부 페이지를 수집하고 정확히 10건 단위인 결과의 빈 종료 페이지 처리
+- 페이지 내용이 같아도 순번으로 이동을 확인하여 동일 거래 보존
+- 내부 페이지 버튼의 기본 form 제출만 취소해 초기 조회를 다시 제출하지 않음
+- 계좌·기간·현재잔액 일관성과 로딩·서버 종료 상태를 확인; 서버 `더보기`는 미지원으로 명확히 중단
+- 합성 파서·수집기 회귀 및 실제 Chrome에서 production DOM 코드를 실행하는 CI 테스트 추가
 
 ### `0.5.0a13` — 제출 이후 원인 보존과 실제 실패 PNG 회귀
 
