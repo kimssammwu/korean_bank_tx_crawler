@@ -57,6 +57,20 @@ class BankNotice(BankUnavailable):
     exit_code = 18
 
 
+class BrowserPermissionRequired(IBKError):
+    """Loopback permission is not granted or could not be verified."""
+
+    code = "browser_permission_required"
+    exit_code = 19
+
+    def __init__(self, message: str, *, browser_permissions: dict[str, str], stage: str = "probe"):
+        super().__init__(message, stage=stage)
+        self.browser_permissions = dict(browser_permissions)
+
+    def diagnostic(self) -> dict:
+        return {**super().diagnostic(), "browser_permissions": dict(self.browser_permissions)}
+
+
 class AuthenticationPaused(IBKError):
     code = "authentication_paused"
     exit_code = 15

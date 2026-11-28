@@ -20,7 +20,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from ._credentials import Credentials
-from .errors import (AuthenticationError, BankNotice, BankUnavailable, ConfigurationError,
+from .errors import (AuthenticationError, BankNotice, BankUnavailable, BrowserPermissionRequired, ConfigurationError,
                      IBKError, IncompleteResult, ParseError, QueryUnconfirmed, SecurityProgramRequired)
 from .models import KST, Snapshot
 from .validation import validate_snapshot
@@ -28,6 +28,8 @@ from .validation import validate_snapshot
 QUICK_URL = "https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10/qcs1010/PQCS101000_i.jsp"
 ALLOWED_HOSTS = {"mybank.ibk.co.kr", "kiup.ibk.co.kr"}
 FIELD_NAMES = {"account": "in_cus_acn", "password": "acnt_pwd", "birthday": "rnno"}
+PERMISSION_NAMES = ("loopback-network", "local-network")
+PERMISSION_STATES = {"granted", "prompt", "denied", "unsupported", "unknown"}
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ def open_browser(options: BrowserOptions):
         service = Service(executable_path=options.driver_path) if options.driver_path else Service()
         driver = webdriver.Chrome(service=service, options=chrome_options)
         driver.set_page_load_timeout(options.timeout)
+        driver.set_script_timeout(min(5.0, options.timeout))
         yield driver
     except IBKError:
         raise
@@ -209,6 +212,62 @@ def _find_field(driver, name: str):
     return visible[0]
 
 
+def _browser_permissions(driver) -> dict[str, str]:
+    """Read permission states only, without requesting access or contacting agents.
+
+    The caller must have checked the IBK HTTPS document first. Only modern names
+    are queried: the legacy combined name can crash older Chromium renderers.
+    """
+    from selenium.common.exceptions import UnexpectedAlertPresentException, WebDriverException
+    unknown = {name: "unknown" for name in PERMISSION_NAMES}
+    try:
+        result = driver.execute_async_script("""
+          const done = arguments[arguments.length - 1];
+          const names = ['loopback-network', 'local-network'];
+          const result = Object.fromEntries(names.map(name => [name, 'unknown']));
+          if (!navigator.permissions || typeof navigator.permissions.query !== 'function') {
+            done(Object.fromEntries(names.map(name => [name, 'unsupported'])));
+            return;
+          }
+          let finished = false;
+          const finish = () => {
+            if (!finished) { finished = true; done(result); }
+          };
+          const timer = setTimeout(finish, 1500);
+          Promise.all(names.map(async name => {
+            try {
+              result[name] = (await navigator.permissions.query({name})).state;
+            } catch (error) {
+              result[name] = error && error.name === 'TypeError' ? 'unsupported' : 'unknown';
+            }
+          })).then(() => { clearTimeout(timer); finish(); },
+                  () => { clearTimeout(timer); finish(); });
+        """)
+    except UnexpectedAlertPresentException:
+        raise
+    except WebDriverException:
+        return unknown
+    if not isinstance(result, dict):
+        return unknown
+    return {name: result.get(name) if isinstance(result.get(name), str)
+            and result[name] in PERMISSION_STATES else "unknown" for name in PERMISSION_NAMES}
+
+
+def _require_loopback_permission(probe: dict) -> None:
+    permissions = probe.get("browser_permissions")
+    if not isinstance(permissions, dict):
+        permissions = {}
+    states = {name: permissions.get(name) if isinstance(permissions.get(name), str)
+              and permissions[name] in PERMISSION_STATES else "unknown" for name in PERMISSION_NAMES}
+    if states["loopback-network"] == "granted":
+        return
+    if states["loopback-network"] in {"unsupported", "unknown"}:
+        message = "Chrome의 기기 내 서비스 접근 권한 상태를 확인하지 못했습니다. 지원되는 Chrome과 전용 프로필로 진단하세요."
+    else:
+        message = "Chrome의 기기 내 서비스 접근 권한이 허용되지 않았습니다. 전용 프로필에서 prepare_profile()로 권한을 확인하세요."
+    raise BrowserPermissionRequired(message, browser_permissions=states)
+
+
 def probe_page(driver, *, seconds: float = 15, clock: Callable[[], float] = time.monotonic,
                sleep: Callable[[float], None] = time.sleep, include_alert_text: bool = False) -> dict:
     """Observe long enough to detect delayed install redirects; never authenticate."""
@@ -216,7 +275,8 @@ def probe_page(driver, *, seconds: float = 15, clock: Callable[[], float] = time
     if type(include_alert_text) is not bool:
         raise ConfigurationError("include_alert_text는 bool이어야 합니다.")
     deadline = clock() + seconds
-    latest = {"scope": "entry_page_only", "status": "not_ready", "fields": [], "readonly_fields": []}
+    latest = {"scope": "entry_page_only", "status": "not_ready", "fields": [], "readonly_fields": [],
+              "browser_permissions": {name: "unknown" for name in PERMISSION_NAMES}}
     while True:
         try:
             _ensure_bank_page(driver, include_alert_text=include_alert_text)
@@ -230,15 +290,17 @@ def probe_page(driver, *, seconds: float = 15, clock: Callable[[], float] = time
                     fields.append(label)
                 if element.get_attribute("readonly") is not None:
                     readonly.append(label)
+            permissions = _browser_permissions(driver)
         except SecurityProgramRequired as error:
-            return {**latest, **error.diagnostic(), "stage": "probe", "fields": [], "readonly_fields": []}
+            return {**latest, **error.diagnostic(), "stage": "probe", "fields": [], "readonly_fields": [],
+                    "browser_permissions": {name: "unknown" for name in PERMISSION_NAMES}}
         except UnexpectedAlertPresentException as error:
             raise _alert_error(_unexpected_alert_text(driver, error), include_alert_text=include_alert_text, stage="probe") from None
         except IBKError as error:
             error.stage = "probe"
             raise
         latest = {**latest, "status": "form_visible" if len(fields) == 3 else "not_ready",
-                  "fields": fields, "readonly_fields": readonly}
+                  "fields": fields, "readonly_fields": readonly, "browser_permissions": permissions}
         if clock() >= deadline:
             return latest
         sleep(min(0.5, max(0, deadline - clock())))
@@ -270,9 +332,11 @@ def doctor(options: BrowserOptions, *, observe_seconds: float = 15, include_aler
         raise
     except IBKError as error:
         result = {"fields": [], "readonly_fields": [], **error.diagnostic()}
-    return {**result, "scope": "entry_page_only", "credentials_submitted": False,
+    return {"browser_permissions": {name: "unknown" for name in PERMISSION_NAMES},
+            **result, "scope": "entry_page_only", "credentials_submitted": False,
             "stage": result.get("stage", stage), "browser_version": version,
-            "checked_at": datetime.now(KST).isoformat(), "headless": options.headless}
+            "checked_at": datetime.now(KST).isoformat(), "headless": options.headless,
+            "profile_mode": "persistent" if options.profile_dir is not None else "temporary"}
 
 
 def _select_date(driver, prefix: str, value: date) -> None:
@@ -373,6 +437,7 @@ def collect(driver, credentials: Credentials, start: date, end: date, *, timeout
         raise ParseError("조회 화면의 입력 구조를 확인하지 못했습니다.")
     if probe["readonly_fields"]:
         raise ConfigurationError("보안 입력기의 직접 키보드 입력 가능 여부가 확인되지 않았습니다.")
+    _require_loopback_permission(probe)
     _select_date(driver, "inqy_sttg_ymd", start)
     _select_date(driver, "inqy_eymd", end)
     _choose_all_transactions(driver)

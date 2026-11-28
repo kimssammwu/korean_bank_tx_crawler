@@ -1,6 +1,6 @@
 # 기업은행 개인계좌 API
 
-상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a3`이며,
+상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a4`이며,
 검토일은 2026-11-28입니다.
 
 이 모듈은 기존 `get_transactions()` 호출 방식으로 IBK 개인 원화계좌를 조회하기 위한
@@ -32,32 +32,110 @@ uv sync --upgrade-package korean-bank-tx-crawler
 uv run python -c "from importlib.metadata import version; print(version('korean-bank-tx-crawler'))"
 ```
 
-진단 안내문 옵션은 `0.5.0a2`부터 제공됩니다. 기존 PyPI 배포본과 이 포크를 구분하세요.
+진단 안내문 옵션은 `0.5.0a2`, 브라우저 권한 진단과 프로필 준비는 `0.5.0a4`부터 제공됩니다.
+기존 PyPI 배포본과 이 포크를 구분하세요.
 
 Python 3.10 이상, Chrome/Chromium 및 맞는 ChromeDriver가 필요합니다.
 Selenium Manager가 드라이버를 준비할 수 있으며, 별도로 설치한 드라이버도 지정할 수 있습니다.
 GUI가 기본값이고, 공식 은행 보안프로그램이 동일 PC에서 정상 작동해야 합니다.
+실제 조회에는 Permissions API에서 `loopback-network` 상태를 조회할 수 있는
+Chrome/Chromium이 필요합니다. 지원하지 않거나 상태를 확인하지 못하면 인증정보를 입력하지 않습니다.
 Python 코드의 OS별 처리를 분리했지만 Windows/macOS 은행 조회와 Linux headless 수집 성공은 검증하지 않았습니다.
+
+### 전용 프로필 준비
+
+처음에는 GUI를 사용할 수 있는 환경의 실제 터미널에서 실행합니다.
+
+```bash
+uv run python -m simple_bank_korea.ibk prepare-profile --profile-dir ~/.local/share/ibk-query/chrome
+```
+
+1. 빠른조회 화면을 표시한 Chrome 창을 유지합니다.
+2. IBK 사이트가 **이 기기의 다른 앱 및 서비스에 액세스** 권한을 요청하면 사용자가 직접 허용합니다.
+   이는 `loopback-network` 권한입니다. `local-network`까지 일괄 허용할 필요는 없습니다.
+3. 계좌번호·생년월일·비밀번호를 입력하지 않고, 터미널로 돌아와 Enter를 누릅니다.
+4. 준비 명령은 빠른조회 화면에 한 번 다시 진입해 상태를 진단하고 브라우저를 종료합니다.
+
+결과는 진단 사전이며 `manual_step_completed`도 포함합니다. 이 값이 `True`이거나 CLI가
+정상 종료됐다는 사실은 사용자 대기가 끝났다는 뜻일 뿐, 권한이 허용됐다는 뜻은 아닙니다.
+`browser_permissions`와 실제 진단 상태를 확인하세요.
+준비 결과의 `credentials_submitted=False`는 라이브러리가 인증정보를 제출하지 않았다는 뜻이며,
+사용자가 GUI에서 직접 수행한 동작을 추적한 결과는 아닙니다.
+
+보안프로그램 설치 안내가 먼저 나오면 같은 PC에서
+[IBK 공식 통합설치](https://mybank.ibk.co.kr/uib/jsp/common/install_vp.jsp)와
+[IPinside 설치 안내](https://mybank.ibk.co.kr/uib/jsp/guest/gud/CGUD204005_i_01.jsp)를 확인합니다.
+프로필 준비는 프로그램 설치·실행이나 권한 승인을 자동으로 수행하지 않습니다.
+
+`--profile-dir`는 필수입니다. 기본 임시 프로필은 종료 후 정리되므로 이전 실행의 허용 결과를
+다음 실행에서 재사용할 수 없습니다. 일상 브라우징용 프로필 대신 이 작업 전용 폴더를 사용하세요.
+GUI가 없는 서버에서 `headless=True`로 준비하는 방식은 지원하지 않습니다.
+
+Python에서도 인증정보 없이 준비할 수 있습니다.
+
+```python
+from pathlib import Path
+from simple_bank_korea.ibk import prepare_profile
+
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
+result = prepare_profile(profile_dir=profile_dir)
+```
+
+기본값은 터미널에서 Enter 입력을 기다립니다. 노트북·서비스처럼 대화형 터미널이 없는
+호출 환경에서는 사용자의 수동 설정 완료를 기다리는 인자 없는 `wait_for_user` 콜백을 명시하거나,
+위 CLI를 실제 터미널에서 실행하세요. 준비 단계에서 사용하는 Chrome 창의 권한을 직접
+변경해야 하며, 콜백에는 WebDriver가 전달되지 않습니다. 콜백은 자동 승인 기능이 아닙니다.
+
+`IBKClient(headless=False, profile_dir=profile_dir).prepare_profile()`도 제공합니다.
+같은 사용자 데이터 디렉터리를 사용하는 Chrome은 동시에 실행할 수 없으므로,
+준비가 끝나 브라우저가 종료된 뒤 다음 진단·조회로 넘어갑니다.
+
+### 준비한 프로필로 진단하기
+
+```python
+import json
+from pathlib import Path
+from simple_bank_korea.ibk import diagnose
+
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
+result = diagnose(headless=True, profile_dir=profile_dir, observe_seconds=15)
+print(json.dumps(result, ensure_ascii=False, indent=2))
+```
+
+`profile_mode="persistent"`와 `browser_permissions["loopback-network"]="granted"`를
+확인합니다. `profile_mode`는 프로필 선택 방식이며, 권한이 영구적으로 보장된다는 뜻은 아닙니다.
+프로필 설정 변경·초기화 등에 따라 권한은 달라질 수 있으므로 실제 조회에서도 다시 확인합니다.
+
+**`status="form_visible"`는 세 입력란이 DOM에서 확인됐다는 뜻입니다.**
+`readonly_fields=[]`나 권한 `granted`까지 확인돼도 Agent의 실통신, 인증, 거래내역 수집이
+성공했다는 증거는 아닙니다. 권한창이 표시되는 동안에도 입력 폼은 보일 수 있습니다.
+일반 창에서 준비한 뒤 headless에서도 같은 프로필로 진단해 두 실행을 구분합니다.
 
 ### 기존 거래 목록 인터페이스
 
 ```python
 import os
+from pathlib import Path
 from simple_bank_korea import get_transactions
 
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
 rows = get_transactions(
     "ibk",  # 기업, 기업은행, IBK기업은행도 허용
     bank_num=os.environ["IBK_ACCOUNT"],
     birthday=os.environ["IBK_BIRTHDAY"],
     password=os.environ["IBK_PASSWORD"],
     days=7,
-    headless=False,
+    headless=True,
+    profile_dir=profile_dir,
 )
 ```
 
 이 예제는 환경변수에 이미 준비한 값을 읽습니다. 라이브러리가 `.env`를 자동으로 읽거나
 비밀번호를 저장하지 않습니다. 값은 문자열이어야 하며, 계좌번호의 하이픈은 제거합니다.
 정수로 넘긴 생년월일·비밀번호를 0으로 채워 추측하지 않습니다.
+**준비·진단과 동일한 `profile_dir`를 실제 조회에도 전달해야 합니다.**
+권한 확인 결과가 `granted`가 아니면 계좌정보 입력 전에 `BrowserPermissionRequired`로 중단합니다.
+권한을 읽을 수 없는 브라우저를 위해 자동 허용하거나 보안 기능을 해제하는 대체 경로는 없습니다.
 
 각 행의 필드:
 
@@ -78,16 +156,17 @@ rows = get_transactions(
 ### 스냅샷과 반복 호출
 
 ```python
-from datetime import date
+import os
+from pathlib import Path
 from simple_bank_korea.ibk import IBKClient
 
-client = IBKClient(headless=False, timeout=45, max_pages=100)
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
+client = IBKClient(headless=True, profile_dir=profile_dir, timeout=45, max_pages=100)
 snapshot = client.get_snapshot(
     bank_num=os.environ["IBK_ACCOUNT"],
     birthday=os.environ["IBK_BIRTHDAY"],
     password=os.environ["IBK_PASSWORD"],
-    start_date=date(2026, 11, 1),
-    end_date=date(2026, 11, 28),
+    days=7,
 )
 
 assert snapshot.complete
@@ -96,7 +175,8 @@ for transaction in snapshot.transactions:
     print(transaction.date, transaction.time_precision, transaction.amount)
 ```
 
-예시 날짜는 실행일에 맞게 변경합니다. 날짜 인자와 `days`를 동시에 지정하면 오류입니다.
+날짜를 지정하려면 `start_date`와 `end_date`를 함께 전달합니다.
+날짜 인자와 `days`를 동시에 지정하면 오류입니다.
 인자를 생략하면 오늘을 포함한 30일이며, `days=7`은 오늘을 포함한 7일입니다.
 명시적 기간은 `datetime.date`로 전달하고, 실제 조회 시점에서 최근 6개월 안이어야 합니다.
 
@@ -114,26 +194,29 @@ for transaction in snapshot.transactions:
 
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `headless` | `False` | 우선 화면을 표시하는 방식으로 실계좌 검증 |
+| `headless` | `False` | 브라우저 화면 표시 여부. 프로필 준비는 GUI만 지원 |
 | `profile_dir` | `None` | 호출마다 전용 임시 Chrome 프로필 생성·종료 후 정리 |
 | `timeout` | `45` | 페이지 로딩·결과 대기별 제한 초. 전체 호출의 총 제한시간이 아님 |
 | `chrome_binary` | `None` | 사용할 Chrome/Chromium 실행 파일 |
 | `driver_path` | `None` | 지정하지 않으면 Selenium이 드라이버 선택 |
 | `max_pages` | `100` | 첫 페이지를 포함한 최대 페이지 수, 허용 범위 1~100 |
 
-은행 환경이 프로필 유지에 의존한다면 별도의 `profile_dir`를 명시할 수 있습니다.
+수동으로 허용한 권한을 재사용하려면 준비·진단·조회 모두에 같은 `profile_dir`를 명시합니다.
 일상 브라우징용 프로필과 공유하지 마세요. POSIX에서는 사용자 소유·권한 700인 전용 폴더를
 요구하며, Windows에서는 OS 사용자 프로필의 접근 제어를 따릅니다. 선택한 영구 프로필은
-라이브러리가 지우지 않습니다. 같은 프로필을 여러 프로세스에서 동시에 사용하지 마세요.
+라이브러리가 지우지 않습니다. 사이트 권한·쿠키 등 Chrome 데이터가 이 폴더에 남습니다.
+같은 프로필을 여러 프로세스에서 동시에 사용하지 마세요.
 동일 `IBKClient`의 겹치는 호출은 `RunAlreadyActive`로 거부합니다.
 
 ### 인증 없는 진단
 
 ```python
 import json
+from pathlib import Path
 from simple_bank_korea.ibk import diagnose
 
-result = diagnose(headless=True, observe_seconds=15)
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
+result = diagnose(headless=True, profile_dir=profile_dir, observe_seconds=15)
 print(json.dumps(result, ensure_ascii=False, indent=2))
 ```
 
@@ -152,6 +235,8 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
 | `alert.id` | 안내문 비교용 식별값. 은행이 제공한 오류 코드는 아님 |
 | `alert.text` | 명시적으로 요청한 경우에만 포함하는 안내문 |
 | `readonly_fields` | 정상 키보드 입력을 허용하지 않는 입력란 목록 |
+| `browser_permissions` | 현재 문서에서 읽은 `loopback-network`·`local-network` 권한 상태 |
+| `profile_mode` | `temporary` 또는 `persistent`. 이번 브라우저의 프로필 사용 방식 |
 | `browser_version`, `headless` | 진단에 사용한 브라우저 버전과 실행 모드 |
 
 주요 `status`는 다음과 같습니다.
@@ -167,6 +252,27 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
 `unsupported_environment`, `maintenance`, `unknown` 중 하나입니다. 문구에 따른 분류이므로
 실제 원인을 확정하는 값은 아닙니다. 안내창이 없으면 `alert` 필드도 없을 수 있습니다.
 옵션 형식이나 로컬 구성 문제 등은 `ConfigurationError` 예외로 전달될 수 있습니다.
+페이지 접근 실패나 은행 안내로 권한 조회에 도달하지 못하면 `browser_permissions`의 값은 `unknown`입니다.
+
+#### 브라우저 권한 상태
+
+`browser_permissions`는 `navigator.permissions.query()`로 두 권한을 각각 읽은 결과입니다.
+이 조회는 권한을 요청·승인하거나 로컬 Agent에 시험 연결하지 않습니다. 기존 페이지의
+스크립트가 권한창을 표시하는 동작과 구분하세요. 이전 이름인 `local-network-access`는
+일부 Chrome에서 렌더러 종료 문제가 알려져 있어 조회하지 않습니다.
+
+| 상태 | 의미 |
+| --- | --- |
+| `granted` | 현재 문서에서 해당 접근 권한이 허용됨. Agent 설치·실행·통신 성공을 뜻하지 않음 |
+| `prompt` | 권한 허용이 필요함. 지금 권한창이 화면에 표시되는지까지 알려주는 값은 아님 |
+| `denied` | 현재 문서에서 접근이 거부됨. 사용자의 차단 클릭이 원인이라고 단정할 수 없음 |
+| `unsupported` | 현재 브라우저가 API 또는 해당 권한 이름 조회를 지원하지 않음 |
+| `unknown` | 문서 전환, 브라우저 오류, 시간 초과 등으로 권한 상태를 확인하지 못함 |
+
+수집 전에 필요한 조건은 **`loopback-network == "granted"`**입니다.
+`prompt`, `denied`, `unsupported`, `unknown`이면 인증정보를 입력하지 않고 중단합니다.
+`local-network`는 로컬 네트워크의 다른 기기에 관한 권한이며, 두 권한을 모두 허용하도록
+요구하지 않습니다. 진단 결과의 권한 상태는 조회한 문서의 관측값이며 이후 상태가 바뀔 수 있습니다.
 
 #### 안내문 원문이 필요한 경우
 
@@ -174,7 +280,7 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
 `include_alert_text=True`를 명시합니다.
 
 ```python
-result = diagnose(headless=True, include_alert_text=True)
+result = diagnose(headless=True, profile_dir=profile_dir, include_alert_text=True)
 print(json.dumps(result, ensure_ascii=False, indent=2))
 ```
 
@@ -226,10 +332,10 @@ Agent 설치·실행이나 브라우저 권한 설정을 자동으로 바꾸지 
 2. 필요한 프로그램은 공식 페이지의 설치·실행 안내를 따릅니다. 일반 Chrome에서
    [빠른조회 화면](https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10/qcs1010/PQCS101000_i.jsp)을
    열어 같은 Agent 안내가 사라지는지 확인합니다. 이 단계에는 계좌정보를 입력하지 않습니다.
-3. 같은 PC에서 `diagnose(headless=False, include_alert_text=True)`를 실행합니다.
-   일반 Chrome에서는 되지만 이 진단에서 실패하면 별도 Chrome 프로필의 설정·권한이나
-   브라우저와 Agent의 연동 차이를 확인할 단계입니다. 기본값은 매번 새 임시 프로필입니다.
-4. 화면 표시 모드에서 입력 폼이 확인된 뒤 `headless=True`로 비교합니다.
+3. 같은 PC에서 `diagnose(headless=False, profile_dir=profile_dir, include_alert_text=True)`를 실행합니다.
+   이때 [전용 프로필 준비](#전용-프로필-준비) 절차를 사용해 실제 조회에 쓸 프로필의 권한을
+   설정합니다. 일반 Chrome의 평소 프로필에서 허용해도 매번 생성되는 임시 프로필에는 이어지지 않습니다.
+4. 준비한 `profile_dir`로 화면 표시 모드의 진단을 확인한 뒤 같은 프로필의 `headless=True`와 비교합니다.
    `form_visible`은 인증·수집 성공을 뜻하지 않으며, 실제 조회는 별도로 검증해야 합니다.
 
 [IBK의 Ubuntu 설치 안내](https://mybank.ibk.co.kr/uib/jsp/guest/gud/CGUD204005_i_01.jsp)는
@@ -237,11 +343,12 @@ Agent 설치·실행이나 브라우저 권한 설정을 자동으로 바꾸지 
 함께 확인하세요. 다른 보안프로그램의 필요 여부는 공식 통합설치 화면에서 별도로 확인합니다.
 
 프로그램을 설치·실행했는데도 감지되지 않으면 Chrome의 해당 IBK 사이트 설정에서
-로컬 네트워크·루프백 네트워크 관련 권한도 확인할 수 있습니다.
+루프백 접근 권한을 확인합니다. **이 기기의 다른 앱 및 서비스에 액세스** 권한창은
+`loopback-network` 요청에 해당하며, `local-network`까지 일괄 허용하는 설정은 필요하지 않습니다.
 [Chrome 공식 도움말](https://support.google.com/chrome/answer/114662?hl=ko)과
 [로컬 접근 설명](https://developer.chrome.com/docs/modern-web-guidance/guides/security/local-network-access)은
 웹사이트에서 기기 내 서비스로 연결할 때 권한이 필요할 수 있음을 설명합니다.
-실제 Agent의 통신 방식이나 차단 여부가 확인되지 않았다면 이는 점검 후보입니다.
+다만 해당 권한이 없었다는 사실만으로 모든 Agent 감지 실패의 원인을 설명할 수는 없습니다.
 
 공식 자료 확인일: 2026-11-28. 특정 Agent가 설치됐다는 사실만으로 조회 성공을 보장하지 않습니다.
 
@@ -249,7 +356,8 @@ Agent 설치·실행이나 브라우저 권한 설정을 자동으로 바꾸지 
 
 ```python
 from simple_bank_korea.ibk import (
-    AuthenticationError, QueryUnconfirmed, SecurityProgramRequired, IBKError,
+    AuthenticationError, BrowserPermissionRequired, QueryUnconfirmed,
+    SecurityProgramRequired, IBKError,
 )
 
 try:
@@ -257,6 +365,10 @@ try:
 except (AuthenticationError, QueryUnconfirmed):
     # 예약 실행 앱이라면 중지 상태를 영속 저장하고 다음 예약도 건너뜁니다.
     # 은행에서 직접 원인을 확인한 후에만 client.resume_auth()로 재개합니다.
+    raise
+except BrowserPermissionRequired as error:
+    # 인증정보 입력 전 중단입니다. 같은 전용 프로필을 GUI에서 준비한 뒤 재진단합니다.
+    print(error.browser_permissions)
     raise
 except SecurityProgramRequired:
     # 해당 PC의 은행 공식 설치 절차를 확인합니다.
@@ -273,6 +385,7 @@ except IBKError:
 | --- | --- |
 | `ConfigurationError` | 인증정보 형식, 날짜, 옵션 또는 프로필 경로 문제 |
 | `SecurityProgramRequired` | 은행 보안프로그램 요구 |
+| `BrowserPermissionRequired` | 입력 전 `loopback-network` 권한을 확인하지 못함. `code="browser_permission_required"`, 종료 코드 `19`, `stage="probe"` |
 | `AuthenticationError` | 식별 가능한 인증 오류 |
 | `QueryUnconfirmed` | 최초 제출 후 정상 결과임을 판단하지 못함 |
 | `AuthenticationPaused` | 동일 client가 이전 오류로 중지됨 |
@@ -282,9 +395,13 @@ except IBKError:
 | `BankNotice` | 지원 환경·점검·기타 은행 안내창. `BankUnavailable`의 하위 타입 |
 | `RunAlreadyActive` | 동일 client의 겹치는 작업 |
 
-`error.diagnostic()`으로 예외의 `status`, `message`와 제공된 `stage`, `alert` 정보를
+`error.diagnostic()`으로 예외의 `status`, `message`와 제공된 `stage`, `alert`, `browser_permissions` 정보를
 사전 형태로 받을 수 있습니다. 일반 조회의 안내문 정보에는 종류와 식별값을 포함하며
 원문은 포함하지 않습니다. `BankNotice`는 기존 `except BankUnavailable`에서도 잡힙니다.
+
+`BrowserPermissionRequired`의 `browser_permissions`로 어떤 상태 때문에 중단됐는지
+확인할 수 있습니다. 이 예외는 인증 제출 전의 환경 점검 실패이며 client의 인증 중지 상태를
+새로 설정하지 않습니다. 프로필 준비와 진단도 이전 인증 오류 중지 상태를 해제하지 않습니다.
 
 한 호출에서 최초 인증 제출은 한 번입니다. `AuthenticationError` 또는 `QueryUnconfirmed`를
 받은 client는 메모리에서 중지되고, 이후 조회는 브라우저를 시작하기 전에 거부합니다.
@@ -327,6 +444,9 @@ canvas fallback 표는 추출 단계에서 제외될 수 있습니다. 실제 IB
 
 **실계좌 인증, 현재 성공 화면 파싱, Selenium 실조회, headless·예약 수집 성공은 아직 검증하지 않았습니다.**
 일반 브라우저에서 입력 폼을 확인한 결과와 별도 WebDriver 실행을 구분합니다.
+사용자가 제공한 Chrome 157 GUI에서는 기기 내 앱·서비스 접근 권한창과
+`form_visible`, `readonly_fields=[]` 진단 결과를 확인했습니다. 이는 Agent 실통신이나
+실계좌 조회 성공의 증거가 아닙니다. 영구 프로필과 권한 상태 확인도 그 성공을 보장하지 않습니다.
 오프라인 테스트의 fixture는 전부 합성 데이터이며 실제 계좌자료를 저장소에 넣지 않았습니다.
 
 ## 개발·검증
@@ -348,6 +468,13 @@ python -m build
 - [과거 IBK Selenium 예제](https://github.com/Alghost/maso-ibk-bank/blob/3d811251871b9828005d6d7f5180f697ba22f935/maso.py): 입력 이름과 경로 조사 단서, 구형 파서는 재사용하지 않음
 - [IBK 개인 빠른조회](https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10/qcs1010/PQCS101000_i.jsp)
 - [IBK 보안프로그램 안내](https://mybank.ibk.co.kr/uib/jsp/common/install_vp.jsp)
+- [IBK IPinside 설치 안내](https://mybank.ibk.co.kr/uib/jsp/guest/gud/CGUD204005_i_01.jsp)
+- [Chrome 사이트 권한 설정](https://support.google.com/chrome/answer/114662?hl=ko)
+- [Chrome 로컬·루프백 네트워크 권한](https://developer.chrome.com/docs/modern-web-guidance/guides/security/local-network-access)
+- [Chromium 권한 이름 정의](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/third_party/blink/renderer/modules/permissions/permission_descriptor.idl)
+- [Chromium 권한창 문구](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/components/permissions_strings.grdp)
+- [ChromeDriver 프로필 재사용](https://developer.chrome.com/docs/chromedriver/capabilities)
+- [Chrome headless](https://developer.chrome.com/docs/automation-and-testing/headless)
 - [Selenium Chrome](https://www.selenium.dev/documentation/webdriver/browsers/chrome/)
 - [Python zoneinfo](https://docs.python.org/3/library/zoneinfo.html)
 

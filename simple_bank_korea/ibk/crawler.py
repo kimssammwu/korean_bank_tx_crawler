@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from typing import Any, Iterator, Literal, cast
+from typing import Any, Callable, Iterator, Literal, cast
 
 from .._types import Transaction as TransactionDict
 from ._credentials import personal_credentials
@@ -18,6 +18,7 @@ from .browser import BrowserOptions, collect_snapshot, doctor, validate_options
 from .errors import (AuthenticationError, AuthenticationPaused, ConfigurationError,
                      QueryUnconfirmed, RunAlreadyActive)
 from .models import KST, Snapshot
+from .profile import prepare_profile as prepare_browser_profile
 from .validation import validate_snapshot
 
 
@@ -71,6 +72,8 @@ class IBKClient:
                  driver_path: str | None = None, max_pages: int = 100):
         if profile_dir is not None and not isinstance(profile_dir, (str, Path)):
             raise ConfigurationError("profile_dir는 경로 문자열 또는 pathlib.Path여야 합니다.")
+        if isinstance(profile_dir, str) and (not profile_dir.strip() or "\x00" in profile_dir):
+            raise ConfigurationError("profile_dir는 비어 있지 않은 전용 프로필 경로여야 합니다.")
         self.options = BrowserOptions(profile_dir=Path(profile_dir) if profile_dir is not None else None,
                                       headless=headless, timeout=timeout, binary=chrome_binary,
                                       driver_path=driver_path, max_pages=max_pages)
@@ -104,6 +107,18 @@ class IBKClient:
         """
         with self._operation():
             return doctor(self.options, observe_seconds=observe_seconds, include_alert_text=include_alert_text)
+
+    def prepare_profile(self, *, wait_for_user: Callable[[], None] | None = None,
+                        observe_seconds: float = 15, include_alert_text: bool = False) -> dict[str, Any]:
+        """Keep a persistent GUI profile open until the user finishes setup.
+
+        This never changes the client's authentication pause. Completion means
+        the manual wait ended, not that a permission or account query succeeded.
+        """
+        with self._operation():
+            return prepare_browser_profile(self.options, wait_for_user=wait_for_user,
+                                           observe_seconds=observe_seconds,
+                                           include_alert_text=include_alert_text)
 
     def get_snapshot(self, bank_num: str, birthday: str, password: str,
                      days: int | None = None, *, start_date: date | None = None,
@@ -174,3 +189,19 @@ def diagnose(*, headless: bool = False, profile_dir: str | Path | None = None,
     return IBKClient(headless=headless, profile_dir=profile_dir, timeout=timeout,
                      chrome_binary=chrome_binary, driver_path=driver_path).diagnose(
                          observe_seconds=observe_seconds, include_alert_text=include_alert_text)
+
+
+def prepare_profile(profile_dir: str | Path, *, wait_for_user: Callable[[], None] | None = None,
+                    timeout: float = 45, chrome_binary: str | None = None,
+                    driver_path: str | None = None, observe_seconds: float = 15,
+                    include_alert_text: bool = False) -> dict[str, Any]:
+    """Open a dedicated GUI profile for manual setup, then diagnose it.
+
+    Without a callback, an interactive terminal waits for Enter. No account
+    credentials are accepted or submitted by the library. Reuse profile_dir in
+    later calls; manual_step_completed does not mean permission was granted.
+    """
+    return IBKClient(headless=False, profile_dir=profile_dir, timeout=timeout,
+                     chrome_binary=chrome_binary, driver_path=driver_path).prepare_profile(
+                         wait_for_user=wait_for_user, observe_seconds=observe_seconds,
+                         include_alert_text=include_alert_text)

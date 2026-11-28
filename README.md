@@ -23,7 +23,7 @@ IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 �
 python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-현재 개발 버전은 `0.5.0a3`이며 Python 3.10 이상이 필요합니다.
+현재 개발 버전은 `0.5.0a4`이며 Python 3.10 이상이 필요합니다.
 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
@@ -80,22 +80,70 @@ for tx in transactions:
 
 ## 기업은행 사용하기
 
+### 1. 전용 Chrome 프로필 준비
+
+처음에는 실제 터미널에서 다음 명령을 실행합니다. Chrome 창이 열려 있는 동안
+IBK의 **이 기기의 다른 앱 및 서비스에 액세스** 권한을 직접 허용하고,
+터미널로 돌아와 Enter를 누릅니다. 이 명령은 계좌정보를 입력하거나 권한을 자동 승인하지 않습니다.
+
+```bash
+uv run python -m simple_bank_korea.ibk prepare-profile --profile-dir ~/.local/share/ibk-query/chrome
+```
+
+Enter를 누르면 빠른조회 화면에 한 번 다시 진입해 진단한 뒤 브라우저를 종료합니다.
+명령이 끝났다는 사실만으로 권한 허용이 확인되지는 않으므로 다음 진단 결과를 확인합니다.
+보안프로그램 설치 안내가 나오면 같은 PC에서
+[IBK 공식 설치 안내](https://mybank.ibk.co.kr/uib/jsp/common/install_vp.jsp)를 먼저 확인합니다.
+GUI를 표시할 수 있는 환경이 필요하며, `prepare-profile`은 headless 준비를 지원하지 않습니다.
+
+### 2. 같은 프로필로 인증 없이 진단
+
+```python
+import json
+from pathlib import Path
+from simple_bank_korea.ibk import diagnose
+
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
+result = diagnose(headless=True, profile_dir=profile_dir)
+print(json.dumps(result, ensure_ascii=False, indent=2))
+```
+
+`browser_permissions["loopback-network"]`가 `granted`인지 확인합니다.
+`local-network`는 다른 기기로의 접근 권한이며, 함께 허용할 필요는 없습니다.
+`profile_mode="persistent"`는 지정한 프로필을 사용했다는 뜻입니다.
+**`form_visible`, 빈 `readonly_fields`, 권한 `granted`만으로 Agent 통신이나 실계좌 조회 성공을
+확인한 것은 아닙니다.** 진단은 계좌정보를 입력·제출하지 않습니다.
+
+기본 `profile_dir=None`은 호출마다 새 임시 프로필을 만듭니다. 이 경우 앞서 허용한 권한을
+다음 실행에서 재사용할 수 없으므로 **준비·진단·실제 조회에 같은 `profile_dir`를 전달**하세요.
+한 프로필을 사용하는 Chrome을 동시에 여러 개 실행하지 마세요.
+
+### 3. 같은 프로필로 거래 조회
+
 계좌번호·생년월일·비밀번호는 문자열로 전달합니다. 앞자리 0을 잃은 정수 값을 추측해서
 은행에 제출하지 않도록 IBK는 정수 인증정보를 거부합니다.
 
 ```python
 import os
+from pathlib import Path
 from simple_bank_korea import get_transactions
 
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
 transactions = get_transactions(
     bank_name="ibk",
     bank_num=os.environ["IBK_ACCOUNT"],
     birthday=os.environ["IBK_BIRTHDAY"],
     password=os.environ["IBK_PASSWORD"],
     days=7,
-    headless=False,
+    headless=True,
+    profile_dir=profile_dir,
 )
 ```
+
+위 예제는 환경변수에 이미 준비한 값을 읽으며 인증정보를 코드에 적지 않습니다.
+수집기는 인증정보 입력 전에 `loopback-network` 권한을 다시 확인합니다.
+`prompt`, `denied`, `unsupported`, `unknown`이면 `BrowserPermissionRequired`로 중단합니다.
+권한을 조회할 수 있는 최신 Chrome/Chromium이 필요하며, 권한 자동 부여나 보안 기능 해제는 하지 않습니다.
 
 기존 라이브러리와 같은 `list[dict]`를 최신 거래순으로 반환합니다.
 IBK의 `date`는 호환성을 위해 시간대 표시가 없는 한국시간이며,
@@ -105,9 +153,12 @@ IBK의 `date`는 호환성을 위해 시간대 표시가 없는 한국시간이�
 현재 잔액과 시간대가 포함된 거래시각이 필요하면 `get_snapshot()`을 사용합니다.
 
 ```python
+import os
+from pathlib import Path
 from simple_bank_korea.ibk import IBKClient
 
-client = IBKClient(headless=False)
+profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
+client = IBKClient(headless=True, profile_dir=profile_dir)
 snapshot = client.get_snapshot(
     bank_num=os.environ["IBK_ACCOUNT"],
     birthday=os.environ["IBK_BIRTHDAY"],
@@ -119,31 +170,27 @@ print(snapshot.observed_at)      # 시간대 정보 포함
 ```
 
 이 라이브러리는 인증정보·거래내역을 파일에 저장하거나 예약 실행을 등록하지 않습니다.
+지정한 Chrome 프로필에는 사이트 권한·쿠키 등 브라우저 데이터가 남습니다.
 `IBKClient`는 인증 오류나 최초 제출 후 응답 미확인 시 **동일 인스턴스의 다음 조회를 중지**합니다.
 새 인스턴스나 새 프로세스에는 상태가 이어지지 않으므로, 예약 작업에서는 호출 앱이 중지 상태를
 보존해야 합니다. 단순 함수 `get_transactions()`는 호출마다 새 인스턴스를 만듭니다.
 
-인증 없이 진입 화면만 점검하려면:
+안내문 원문이 필요하면 같은 프로필에서 인증 없는 진단을 실행합니다.
 
 ```python
-import json
-from simple_bank_korea.ibk import diagnose
-
-result = diagnose(headless=True)
+result = diagnose(headless=True, profile_dir=profile_dir, include_alert_text=True)
 print(json.dumps(result, ensure_ascii=False, indent=2))
 ```
 
 진단 결과에는 `status`, `stage`, `scope="entry_page_only"`, `credentials_submitted=False`가
 포함됩니다. 안내창이 있으면 `alert.kind`와 문구 비교용 `alert.id`도 제공합니다.
-기본값은 안내문 원문을 숨기며, 원인이 불분명하면 `diagnose(headless=True,
-include_alert_text=True)`로 인증정보 없이 문구를 확인할 수 있습니다.
+기본값은 안내문 원문을 숨기며, `include_alert_text=True`를 명시할 때만 원문을 포함합니다.
 
 `include_alert_text=True`는 **개인정보 마스킹이 아닙니다**. 일부 제어문자를 제거하고
 2,000자로 제한할 뿐이므로 출력 내용을 공유하기 전에 직접 확인하세요.
 오류가 발생했던 `headless` 값으로 먼저 진단하며, `BankUnavailable`만으로
 headless가 원인이라고 단정할 수 없습니다.
 
-`form_visible`은 입력 폼 확인을 의미하며 인증·수집 성공을 뜻하지 않습니다.
 필수 보안프로그램, 읽기 전용 보안 입력기, 미지원 결과 구조는 추가 환경 확인이 필요합니다.
 진단은 같은 `IBKClient`의 인증 오류 중지 상태를 해제하지 않습니다.
 
@@ -217,6 +264,14 @@ python -m unittest discover -s tests_offline -v
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a4` — 브라우저 권한 진단과 프로필 준비
+
+- 인증 없는 진단에 `loopback-network`·`local-network` 상태와 프로필 사용 방식 추가
+- GUI에서 사용자가 권한을 허용할 때까지 기다리는 `prepare_profile()`·`prepare-profile` CLI 추가
+- 실제 조회는 `loopback-network`가 `granted`일 때만 인증정보를 입력하며, 그 외에는 `BrowserPermissionRequired`로 중단
+- 준비·진단·조회에서 같은 전용 프로필을 재사용하는 절차 문서화
+- 권한 자동 승인·보안 기능 해제 없음, Agent 실통신·실계좌 수집·headless 무인 수집은 검증 대기 중
 
 ### `0.5.0a3` — Agent 설치 안내 분류
 

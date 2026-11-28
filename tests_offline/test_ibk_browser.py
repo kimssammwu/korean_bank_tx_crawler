@@ -32,7 +32,8 @@ START = date(2026, 11, 21)
 END = date(2026, 11, 28)
 CREDS = Credentials(alias="synthetic", account="00000000000001", birthday="000101", password="1234")
 FORM_READY = {"scope": "entry_page_only", "status": "form_visible",
-              "fields": ["account", "password", "birthday"], "readonly_fields": []}
+              "fields": ["account", "password", "birthday"], "readonly_fields": [],
+              "browser_permissions": {"loopback-network": "granted", "local-network": "prompt"}}
 ROW_A = ("2026.11.26 09:00:00", 1000, 1000, "합성 입금")
 ROW_B = ("2026.11.27 09:00:00", -500, 500, "합성 출금")
 ROW_C = ("2026.11.28 09:00:00", 2000, 2500, "합성 입금 2")
@@ -90,6 +91,10 @@ class FakeDriver:
         self.get = MagicMock(side_effect=self._navigate)
         self.find_elements = MagicMock(side_effect=self._find_elements)
         self.execute_script = MagicMock(side_effect=self._read_html)
+        self.execute_async_script = MagicMock(side_effect=lambda *_: {
+            "loopback-network": "granted", "local-network": "prompt"})
+        self.set_page_load_timeout = MagicMock()
+        self.set_script_timeout = MagicMock()
         self.quit = MagicMock()
 
     @property
