@@ -7,10 +7,15 @@ class IBKError(Exception):
     code = "ibk_error"
     exit_code = 1
 
-    def __init__(self, message: str, *, alert: dict[str, str] | None = None, stage: str | None = None):
+    def __init__(self, message: str, *, alert: dict[str, str] | None = None, stage: str | None = None,
+                 webdriver_error: str | None = None, field_state: dict[str, bool | None] | None = None,
+                 submission_attempted: bool | None = None):
         super().__init__(message)
         self.alert = dict(alert) if alert is not None else None
         self.stage = stage
+        self.webdriver_error = webdriver_error
+        self.field_state = dict(field_state) if field_state is not None else None
+        self.submission_attempted = submission_attempted
 
     def diagnostic(self) -> dict:
         """Structured context; normal collection never attaches raw alert text."""
@@ -19,6 +24,12 @@ class IBKError(Exception):
             result["stage"] = self.stage
         if self.alert is not None:
             result["alert"] = dict(self.alert)
+        if self.webdriver_error is not None:
+            result["webdriver_error"] = self.webdriver_error
+        if self.field_state is not None:
+            result["field_state"] = dict(self.field_state)
+        if self.submission_attempted is not None:
+            result["submission_attempted"] = self.submission_attempted
         return result
 
 
@@ -50,6 +61,13 @@ class IncompleteResult(IBKError):
 class BankUnavailable(IBKError):
     code = "bank_unavailable"
     exit_code = 14
+
+
+class BrowserInteractionError(BankUnavailable):
+    """A browser operation failed; diagnostics contain no raw driver message."""
+
+    code = "browser_interaction_failed"
+    exit_code = 20
 
 
 class BankNotice(BankUnavailable):

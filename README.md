@@ -23,7 +23,7 @@ IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 �
 python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-현재 개발 버전은 `0.5.0a4`이며 Python 3.10 이상이 필요합니다.
+현재 개발 버전은 `0.5.0a5`이며 Python 3.10 이상이 필요합니다.
 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
@@ -194,6 +194,41 @@ headless가 원인이라고 단정할 수 없습니다.
 필수 보안프로그램, 읽기 전용 보안 입력기, 미지원 결과 구조는 추가 환경 확인이 필요합니다.
 진단은 같은 `IBKClient`의 인증 오류 중지 상태를 해제하지 않습니다.
 
+### 입력 도중 실패하는 경우
+
+계좌번호가 입력된 뒤 `브라우저 실행 또는 통신에 실패했습니다`로 끝났다면,
+`0.5.0a4`까지의 예외 처리가 입력 도중의 Selenium 오류를 같은 문구로 바꿨을 수 있습니다.
+`0.5.0a5`부터 입력란을 클릭한 뒤 다시 찾아 상태를 확인하고, 오류의 단계·Selenium 예외 종류·
+입력란의 표시/활성/읽기 전용 상태를 `error.diagnostic()`으로 구분합니다.
+
+기존 `main.py`를 고치지 않고 해당 실행의 오류 정보를 확인하려면 프로젝트 디렉터리에서:
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+uv run python - <<'PY'
+import json
+import runpy
+from simple_bank_korea.ibk import IBKError
+
+try:
+    runpy.run_path("main.py", run_name="__main__")
+except IBKError as error:
+    print(json.dumps(error.diagnostic(), ensure_ascii=False, indent=2))
+    raise SystemExit(error.exit_code)
+PY
+```
+
+이 명령은 **`main.py`의 실제 조회를 실행**하며, 인증 없는 `diagnose()`와 다릅니다.
+`main.py`에 지정한 전용 프로필과 `headless` 설정을 그대로 사용합니다.
+오류가 없으면 기존 `main.py`의 동작과 출력이 이어집니다.
+
+`stage="input.password.clear"`라면 비밀번호 입력란을 비우는 단계에서 실패했다는 뜻입니다.
+`submission_attempted=False`는 라이브러리가 조회 버튼 클릭을 시도하기 전이라는 뜻이며,
+계좌정보를 입력란에 전혀 넣지 않았다는 뜻은 아닙니다.
+IBK 공개 키보드 스크립트에는 포커스 시 입력란을 비활성·읽기 전용으로 바꾸는 분기가 있어,
+앞선 `readonly_fields=[]`만으로 이후 입력 가능 여부를 확정할 수 없습니다.
+오류의 원인과 확인 방법은 [입력 단계 오류 진단](docs/ibk.md#입력-단계-오류-진단)에 설명합니다.
+
 상세 API·예외·검증 범위는 [기업은행 안내](docs/ibk.md)에 있습니다.
 실행 예제는 [examples/ibk_query.py](examples/ibk_query.py)이며,
 `--query`를 지정할 때만 인증정보를 입력받아 조회합니다. `--include-alert-text`는
@@ -264,6 +299,14 @@ python -m unittest discover -s tests_offline -v
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a5` — 입력 단계 오류 진단
+
+- 브라우저 시작 실패와 입력 도중의 Selenium 오류를 구분하는 `BrowserInteractionError` 추가
+- 클릭 후 입력란을 다시 찾아 표시·활성·읽기 전용 상태를 확인
+- 실패 단계, Selenium 예외 종류, 입력란 상태와 조회 버튼 클릭 시도 여부를 구조화된 진단으로 제공
+- 계좌번호·비밀번호·생년월일 값이나 원본 Selenium 오류 본문은 진단에 포함하지 않음
+- 기존 `main.py`를 그대로 실행하면서 오류 정보를 확인하는 절차 추가; 실계좌 수집 성공은 검증 대기 중
 
 ### `0.5.0a4` — 브라우저 권한 진단과 프로필 준비
 

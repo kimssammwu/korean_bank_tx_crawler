@@ -20,7 +20,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from ._credentials import Credentials
-from .errors import (AuthenticationError, BankNotice, BankUnavailable, BrowserPermissionRequired, ConfigurationError,
+from .errors import (AuthenticationError, BankNotice, BankUnavailable, BrowserInteractionError, BrowserPermissionRequired, ConfigurationError,
                      IBKError, IncompleteResult, ParseError, QueryUnconfirmed, SecurityProgramRequired)
 from .models import KST, Snapshot
 from .validation import validate_snapshot
@@ -30,6 +30,13 @@ ALLOWED_HOSTS = {"mybank.ibk.co.kr", "kiup.ibk.co.kr"}
 FIELD_NAMES = {"account": "in_cus_acn", "password": "acnt_pwd", "birthday": "rnno"}
 PERMISSION_NAMES = ("loopback-network", "local-network")
 PERMISSION_STATES = {"granted", "prompt", "denied", "unsupported", "unknown"}
+_WEBDRIVER_ERRORS = frozenset({
+    "ElementClickInterceptedException", "ElementNotInteractableException", "InvalidElementStateException",
+    "StaleElementReferenceException", "NoSuchElementException", "InvalidSessionIdException",
+    "NoSuchWindowException", "NoSuchFrameException", "TimeoutException", "JavascriptException",
+    "SessionNotCreatedException", "NoSuchDriverException", "InvalidArgumentException",
+    "InvalidSelectorException", "MoveTargetOutOfBoundsException", "WebDriverException",
+})
 
 
 @dataclass(frozen=True)
@@ -107,18 +114,15 @@ def open_browser(options: BrowserOptions):
         chrome_options.binary_location = options.binary
     driver = None
     try:
-        service = Service(executable_path=options.driver_path) if options.driver_path else Service()
-        driver = webdriver.Chrome(service=service, options=chrome_options)
-        driver.set_page_load_timeout(options.timeout)
-        driver.set_script_timeout(min(5.0, options.timeout))
-        yield driver
-    except IBKError:
-        raise
-    except Exception as error:
-        from selenium.common.exceptions import UnexpectedAlertPresentException
-        if isinstance(error, UnexpectedAlertPresentException):
-            raise _alert_error(_unexpected_alert_text(driver, error)) from None
-        raise BankUnavailable("브라우저 실행 또는 통신에 실패했습니다.") from None
+        with _browser_step(None, "browser_start"):
+            service = Service(executable_path=options.driver_path) if options.driver_path else Service()
+            driver = webdriver.Chrome(service=service, options=chrome_options)
+            driver.set_page_load_timeout(options.timeout)
+            driver.set_script_timeout(min(5.0, options.timeout))
+        # A failure thrown through yield belongs to the caller's operation,
+        # not Chrome startup. Keep a sanitized fallback for unhandled paths.
+        with _browser_step(driver, "browser_session"):
+            yield driver
     finally:
         if driver is not None:
             try:
@@ -127,6 +131,90 @@ def open_browser(options: BrowserOptions):
                 pass
         if temporary_profile:
             temporary_profile.cleanup()
+
+
+def _webdriver_error_name(error: Exception) -> str:
+    from selenium.common.exceptions import WebDriverException
+    if isinstance(error, WebDriverException):
+        name = type(error).__name__
+        return name if name in _WEBDRIVER_ERRORS else "WebDriverException"
+    return "UnexpectedError"
+
+
+def _field_state(field) -> dict[str, bool | None]:
+    """Best-effort flags only. Never read values, text, HTML, or attributes other than readonly."""
+    result: dict[str, bool | None] = {"displayed": None, "enabled": None, "readonly": None}
+    checks = {
+        "displayed": field.is_displayed,
+        "enabled": field.is_enabled,
+        "readonly": lambda: field.get_attribute("readonly") is not None,
+    }
+    for name, check in checks.items():
+        try:
+            value = check()
+            result[name] = value if type(value) is bool else None
+        except Exception:
+            # A stale element/session or a newly appeared alert must not hide
+            # the original failed operation or be guessed to mean False.
+            pass
+    return result
+
+
+@contextmanager
+def _browser_step(driver, stage: str, *, field=None):
+    """Attach a fixed operation name without publishing WebDriver error payloads."""
+    from selenium.common.exceptions import UnexpectedAlertPresentException
+    try:
+        yield
+    except IBKError as error:
+        if error.stage is None:
+            error.stage = stage
+        raise
+    except UnexpectedAlertPresentException as error:
+        raise _alert_error(_unexpected_alert_text(driver, error), stage=stage) from None
+    except Exception as error:
+        kind = _webdriver_error_name(error)
+        state = _field_state(field) if field is not None else None
+        raise BrowserInteractionError(
+            f"브라우저 작업에 실패했습니다 (단계: {stage}, 오류: {kind}). error.diagnostic()으로 상태를 확인하세요.",
+            stage=stage, webdriver_error=kind, field_state=state,
+        ) from None
+
+
+def _require_editable(field, stage: str) -> None:
+    # These checks deliberately propagate WebDriver errors to _browser_step;
+    # only the optional diagnostic snapshot above is best-effort.
+    state = {"displayed": field.is_displayed(), "enabled": field.is_enabled(),
+             "readonly": field.get_attribute("readonly") is not None}
+    if state != {"displayed": True, "enabled": True, "readonly": False}:
+        raise BrowserInteractionError(
+            f"입력란이 일반 키보드로 입력할 수 있는 상태가 아닙니다 (단계: {stage}). 보안 입력기 상태를 확인하세요.",
+            stage=stage, field_state=state,
+        )
+
+
+def _fill_field(driver, label: str, value: str) -> None:
+    prefix = "input." + label
+    with _browser_step(driver, prefix + ".locate"):
+        _ensure_bank_page(driver)
+        field = _find_field(driver, FIELD_NAMES[label])
+    with _browser_step(driver, prefix + ".inspect", field=field):
+        _require_editable(field, prefix + ".inspect")
+    with _browser_step(driver, prefix + ".focus", field=field):
+        field.click()
+    # A focus handler can replace the element or activate a security keypad.
+    # Re-find once and inspect its current state; do not change that state.
+    with _browser_step(driver, prefix + ".refind"):
+        _ensure_bank_page(driver)
+        field = _find_field(driver, FIELD_NAMES[label])
+    with _browser_step(driver, prefix + ".inspect_after_focus", field=field):
+        _require_editable(field, prefix + ".inspect_after_focus")
+    with _browser_step(driver, prefix + ".clear", field=field):
+        field.clear()
+    with _browser_step(driver, prefix + ".inspect_after_clear", field=field):
+        _require_editable(field, prefix + ".inspect_after_clear")
+    with _browser_step(driver, prefix + ".type", field=field):
+        field.send_keys(value)  # Never retry: an error may follow a partial input.
 
 
 def _alert_error(text: str | None, *, include_alert_text: bool = False, stage: str | None = None) -> IBKError:
@@ -424,13 +512,33 @@ def _next_page(driver) -> None:
     matches[0].click()
 
 
+@dataclass
+class _CollectionProgress:
+    submission_attempted: bool = False
+
+
 def collect(driver, credentials: Credentials, start: date, end: date, *, timeout: float = 45, max_pages: int = 100) -> Snapshot:
+    progress = _CollectionProgress()
+    try:
+        with _browser_step(driver, "collection"):
+            return _collect(driver, credentials, start, end, timeout=timeout, max_pages=max_pages, progress=progress)
+    except IBKError as error:
+        # A click attempt does not establish whether the bank received it.
+        # This describes only the library's query-button operation.
+        error.submission_attempted = progress.submission_attempted
+        raise
+
+
+def _collect(driver, credentials: Credentials, start: date, end: date, *,
+             timeout: float, max_pages: int, progress: _CollectionProgress) -> Snapshot:
     validate_options(BrowserOptions(timeout=timeout, max_pages=max_pages))
     credentials.validate()
     if type(start) is not date or type(end) is not date or end < start:
         raise ConfigurationError("조회 종료일이 시작일보다 이릅니다.")
-    _navigate(driver)
-    probe = probe_page(driver)
+    with _browser_step(driver, "navigation"):
+        _navigate(driver)
+    with _browser_step(driver, "probe"):
+        probe = probe_page(driver)
     if probe["status"] == "security_program_required":
         raise SecurityProgramRequired("IBK 공식 보안프로그램 실행 환경을 먼저 확인하세요.", alert=probe.get("alert"), stage="probe")
     if probe["status"] != "form_visible":
@@ -438,39 +546,33 @@ def collect(driver, credentials: Credentials, start: date, end: date, *, timeout
     if probe["readonly_fields"]:
         raise ConfigurationError("보안 입력기의 직접 키보드 입력 가능 여부가 확인되지 않았습니다.")
     _require_loopback_permission(probe)
-    _select_date(driver, "inqy_sttg_ymd", start)
-    _select_date(driver, "inqy_eymd", end)
-    _choose_all_transactions(driver)
+    with _browser_step(driver, "period.start"):
+        _select_date(driver, "inqy_sttg_ymd", start)
+    with _browser_step(driver, "period.end"):
+        _select_date(driver, "inqy_eymd", end)
+    with _browser_step(driver, "transaction_filter"):
+        _choose_all_transactions(driver)
     for label, value in (("account", credentials.account), ("password", credentials.password),
                          ("birthday", credentials.birthday)):
-        _ensure_bank_page(driver)
-        field = _find_field(driver, FIELD_NAMES[label])
-        if field.get_attribute("readonly") is not None or not field.is_enabled():
-            raise ConfigurationError("보안 입력기를 자동 입력할 수 있는 상태가 아닙니다.")
-        field.click()
-        field.clear()
-        field.send_keys(value)
-    buttons = [e for e in driver.find_elements("link text", "조회") if e.is_displayed() and e.is_enabled()]
-    if len(buttons) != 1:
-        raise ParseError("조회 제출 버튼을 정확히 식별하지 못했습니다.")
+        _fill_field(driver, label, value)
+    with _browser_step(driver, "submission.locate"):
+        buttons = [e for e in driver.find_elements("link text", "조회") if e.is_displayed() and e.is_enabled()]
+        if len(buttons) != 1:
+            raise ParseError("조회 제출 버튼을 정확히 식별하지 못했습니다.")
     try:
-        buttons[0].click()  # Exactly one authentication submission per invocation.
-        page = _read_result(driver, credentials, start, end, timeout)
+        progress.submission_attempted = True
+        with _browser_step(driver, "submission"):
+            buttons[0].click()  # Exactly one authentication submission per invocation.
+            page = _read_result(driver, credentials, start, end, timeout)
     except AuthenticationError as error:
         error.stage = "submission"
         raise
     except IBKError as error:
-        raise QueryUnconfirmed("조회 제출 이후 정상 결과를 확인하지 못했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.", alert=error.alert, stage="submission") from None
-    except Exception as error:
-        from selenium.common.exceptions import UnexpectedAlertPresentException
-        if isinstance(error, UnexpectedAlertPresentException):
-            notice = _alert_error(_unexpected_alert_text(driver, error), stage="submission")
-            if isinstance(notice, AuthenticationError):
-                raise notice from None
-            raise QueryUnconfirmed("조회 제출 이후 은행 안내창을 확인했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.", alert=notice.alert, stage="submission") from None
-        # An unfamiliar response may be an authentication failure. Do not send
-        # the same credentials again on tomorrow's timer until it is checked.
-        raise QueryUnconfirmed("조회 제출 이후 정상 결과를 확인하지 못했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.") from None
+        raise QueryUnconfirmed(
+            "조회 제출 이후 정상 결과를 확인하지 못했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.",
+            alert=error.alert, stage="submission", webdriver_error=error.webdriver_error,
+            field_state=error.field_state,
+        ) from None
     first = page
     rows = list(page.transactions)
     expected = page.total_count
@@ -487,8 +589,10 @@ def collect(driver, credentials: Credentials, start: date, end: date, *, timeout
         if pages_read >= max_pages:
             raise IncompleteResult("페이지 수 제한에 도달해 전체 수집을 완료하지 못했습니다.")
         before = _signature(page)
-        _next_page(driver)
-        page = _read_result(driver, credentials, start, end, timeout, previous=before)
+        with _browser_step(driver, "pagination.next"):
+            _next_page(driver)
+        with _browser_step(driver, "pagination.result"):
+            page = _read_result(driver, credentials, start, end, timeout, previous=before)
         if page.total_count != expected:
             raise IncompleteResult("조회 도중 총건수가 달라졌습니다. 다음 일정에 다시 조회합니다.")
         rows.extend(page.transactions)

@@ -1,6 +1,6 @@
 # 기업은행 개인계좌 API
 
-상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a4`이며,
+상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a5`이며,
 검토일은 2026-11-28입니다.
 
 이 모듈은 기존 `get_transactions()` 호출 방식으로 IBK 개인 원화계좌를 조회하기 위한
@@ -33,6 +33,7 @@ uv run python -c "from importlib.metadata import version; print(version('korean-
 ```
 
 진단 안내문 옵션은 `0.5.0a2`, 브라우저 권한 진단과 프로필 준비는 `0.5.0a4`부터 제공됩니다.
+입력 단계별 오류 정보와 클릭 후 입력란 상태 확인은 `0.5.0a5`부터 제공됩니다.
 기존 PyPI 배포본과 이 포크를 구분하세요.
 
 Python 3.10 이상, Chrome/Chromium 및 맞는 ChromeDriver가 필요합니다.
@@ -352,6 +353,103 @@ Agent 설치·실행이나 브라우저 권한 설정을 자동으로 바꾸지 
 
 공식 자료 확인일: 2026-11-28. 특정 Agent가 설치됐다는 사실만으로 조회 성공을 보장하지 않습니다.
 
+### 입력 단계 오류 진단
+
+계좌번호가 입력된 뒤 `BankUnavailable: 브라우저 실행 또는 통신에 실패했습니다`로
+끝났다는 보고가 있었습니다. `0.5.0a4`까지는 브라우저를 관리하는 컨텍스트의 예외 처리가
+입력 도중의 Selenium 오류까지 같은 문구로 바꿨기 때문에, 이 traceback만으로 어느 필드의
+어떤 동작이 실패했는지 알 수 없었습니다. 계좌번호 다음 입력 대상은 비밀번호이지만,
+사용자 화면에서 확인한 계좌번호와 일반 오류 문구만으로 비밀번호 입력기가 원인이라고 확정하지 않습니다.
+
+`0.5.0a5`는 클릭 후 입력란을 다시 찾고 표시·활성·읽기 전용 상태를 확인합니다.
+입력 도중 Selenium 오류에는 `BrowserInteractionError`와 단계 정보를 제공하며,
+진단에는 입력값이나 원본 Selenium 오류 본문을 넣지 않습니다.
+새 오류는 `BankUnavailable`의 하위 타입이므로 기존 `except BankUnavailable`에서도 잡힙니다.
+
+#### 기존 main.py에서 상세 오류 확인
+
+프로젝트 의존성을 갱신한 뒤, 기존 파일을 수정하지 않고 실행할 수 있습니다.
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+uv run python - <<'PY'
+import json
+import runpy
+from simple_bank_korea.ibk import IBKError
+
+try:
+    runpy.run_path("main.py", run_name="__main__")
+except IBKError as error:
+    print(json.dumps(error.diagnostic(), ensure_ascii=False, indent=2))
+    raise SystemExit(error.exit_code)
+PY
+```
+
+**이 명령은 `main.py`에 있는 실제 조회를 한 번 실행합니다.** 계좌정보를 넣지 않는
+`diagnose()`와 다릅니다. 파일에 지정한 `profile_dir`, `headless`와 인증정보 준비 방식을
+그대로 사용하며, 성공하면 원래 파일의 출력과 후속 동작도 실행됩니다.
+라이브러리의 오류 정보만 구조화하므로 `main.py` 자체의 출력이나 로그는 별개입니다.
+
+다음은 구조를 설명하기 위한 **합성 예시의 주요 필드**이며, 사용자 PC에서 관찰한 결과가 아닙니다.
+
+```json
+{
+  "status": "browser_interaction_failed",
+  "stage": "input.password.clear",
+  "webdriver_error": "InvalidElementStateException",
+  "field_state": {
+    "displayed": true,
+    "enabled": false,
+    "readonly": true
+  },
+  "submission_attempted": false
+}
+```
+
+| 필드 | 의미 |
+| --- | --- |
+| `stage` | 실패한 동작. 예를 들어 `input.password.clear`는 비밀번호 입력란을 비우는 단계 |
+| `webdriver_error` | 표준 Selenium 예외 종류. 알 수 없는 Selenium 하위 타입은 `WebDriverException`, 그 외 예외는 `UnexpectedError`. 예외 없이 상태 검사에서 중단한 경우 생략 |
+| `field_state.displayed` | 오류를 다룰 때 확인한 입력란 표시 여부. 확인할 수 없으면 `null` |
+| `field_state.enabled` | 입력란 활성 여부. 확인할 수 없으면 `null` |
+| `field_state.readonly` | 입력란 읽기 전용 여부. 확인할 수 없으면 `null` |
+| `submission_attempted` | 라이브러리가 조회 버튼 클릭을 시도했는지 여부 |
+
+입력 단계는 `input.account.*`, `input.password.*`, `input.birthday.*`로 구분합니다.
+뒤의 동작은 `locate`, `inspect`, `focus`, `refind`, `inspect_after_focus`, `clear`,
+`inspect_after_clear`, `type`입니다. 필드 상태는 해당 시점의 관측값이므로 이후 상태와 다를 수 있고,
+DOM이 교체되거나 브라우저 연결이 끊기면 확인하지 못한 값은 `null`이 됩니다.
+
+`submission_attempted=False`여도 이미 계좌번호 등이 입력란에 들어갔을 수 있습니다.
+이 값은 라이브러리의 조회 버튼 클릭 시도를 나타내며, 은행 스크립트의 모든 통신을 감시하는
+기능이 아닙니다. `True`여도 서버가 요청을 접수하거나 인증에 성공했다는 뜻은 아닙니다.
+
+#### 클릭 전에는 정상이었는데 입력할 때 막히는 이유
+
+IBK의 [빠른조회 페이지](https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10/qcs1010/PQCS101000_i.jsp)는
+비밀번호와 생년월일 입력란에 `data-enc` 속성을 둡니다.
+[공통 키보드 초기화 스크립트](https://mybank.ibk.co.kr/uib/js/common_cert.js?20260827)의
+`initEncKey()`는 이 입력란의 포커스 이벤트에 `tk.onKeyboard()`를 연결합니다.
+[TransKey 스크립트](https://mybank.ibk.co.kr/IBK/uib/sw/raon/Transkey/transkey.js?191107)의
+`onKeyboard()`에는 가상 키패드를 사용하는 경우 입력란을 비활성·읽기 전용으로 바꾸는 분기가 있습니다.
+따라서 진입 화면의 `readonly_fields=[]`와 클릭한 뒤의 입력 가능 여부는 다를 수 있습니다.
+이 코드의 존재는 원인 후보의 근거이며, 사용자 PC에서 해당 분기가 실행됐다는 증거는 아닙니다.
+
+`InvalidElementStateException`은 현재 입력란이 `clear()`·`send_keys()`가 요구하는
+편집 가능 상태가 아닐 때 발생할 수 있고, `ElementClickInterceptedException`은 다른 요소가
+클릭 위치를 가릴 때 발생할 수 있습니다. `StaleElementReferenceException`은 참조한 요소가
+현재 DOM에서 유효하지 않은 경우입니다. [Selenium 입력 동작 설명](https://www.selenium.dev/documentation/webdriver/elements/interactions/)과
+[Selenium 오류 안내](https://www.selenium.dev/documentation/webdriver/troubleshooting/errors/)를 참고하세요.
+
+같은 TransKey 스크립트에는 Linux 사용자 에이전트에서 가상 키패드 사용을 설정하는 코드도 있습니다.
+따라서 Linux에서 이 상태가 확인되면 단순히 대기 시간을 늘리거나 `headless` 설정을 바꾸는 것만으로
+일반 키보드 입력이 가능해진다고 볼 수 없습니다. 현재 라이브러리는 가상 키패드 입력을 구현하지 않았습니다.
+
+[IBK 공식 설치 화면](https://mybank.ibk.co.kr/uib/jsp/common/install_vp.jsp)은 물리 키보드 입력용으로
+**Touch En Nx Key with E2E**를 안내하지만, 이 안내만으로 Linux 지원이나 사용자 PC에서의 해결을
+보장하지 않습니다. IPinside의 루프백 권한 허용과 키보드 입력기 작동은 별도로 확인해야 합니다.
+일반 키보드 입력이 가능해져도 Selenium 입력·실계좌 조회 성공은 별도 확인이 필요합니다.
+
 ## 실패 처리
 
 ```python
@@ -392,10 +490,12 @@ except IBKError:
 | `IncompleteResult` | 총건수·페이지·계좌·기간 확인 실패 또는 일부 결과 |
 | `ParseError` | 지원하지 않는 표, 부정확한 행, 날짜·금액 오류 |
 | `BankUnavailable` | 브라우저 시작, 통신 또는 은행 페이지 접근 문제 |
+| `BrowserInteractionError` | 브라우저 작업 실패 또는 일반 키보드 입력 불가 상태. `BankUnavailable`의 하위 타입이며 `code="browser_interaction_failed"` |
 | `BankNotice` | 지원 환경·점검·기타 은행 안내창. `BankUnavailable`의 하위 타입 |
 | `RunAlreadyActive` | 동일 client의 겹치는 작업 |
 
-`error.diagnostic()`으로 예외의 `status`, `message`와 제공된 `stage`, `alert`, `browser_permissions` 정보를
+`error.diagnostic()`으로 예외의 `status`, `message`와 제공된 `stage`, `alert`, `browser_permissions`,
+`webdriver_error`, `field_state`, `submission_attempted` 정보를
 사전 형태로 받을 수 있습니다. 일반 조회의 안내문 정보에는 종류와 식별값을 포함하며
 원문은 포함하지 않습니다. `BankNotice`는 기존 `except BankUnavailable`에서도 잡힙니다.
 
@@ -447,6 +547,9 @@ canvas fallback 표는 추출 단계에서 제외될 수 있습니다. 실제 IB
 사용자가 제공한 Chrome 157 GUI에서는 기기 내 앱·서비스 접근 권한창과
 `form_visible`, `readonly_fields=[]` 진단 결과를 확인했습니다. 이는 Agent 실통신이나
 실계좌 조회 성공의 증거가 아닙니다. 영구 프로필과 권한 상태 확인도 그 성공을 보장하지 않습니다.
+이후 사용자 환경에서 계좌번호 입력까지 진행한 뒤 일반 브라우저 오류가 발생한 보고를 받았습니다.
+공개 키보드 스크립트의 포커스 후 상태 변경과 예외 정보 손실을 확인해 진단을 보완했으며,
+사용자 PC에서의 정확한 실패 단계와 실제 조회 성공은 아직 확인하지 않았습니다.
 오프라인 테스트의 fixture는 전부 합성 데이터이며 실제 계좌자료를 저장소에 넣지 않았습니다.
 
 ## 개발·검증
@@ -469,6 +572,9 @@ python -m build
 - [IBK 개인 빠른조회](https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10/qcs1010/PQCS101000_i.jsp)
 - [IBK 보안프로그램 안내](https://mybank.ibk.co.kr/uib/jsp/common/install_vp.jsp)
 - [IBK IPinside 설치 안내](https://mybank.ibk.co.kr/uib/jsp/guest/gud/CGUD204005_i_01.jsp)
+- [IBK 키보드보안 안내](https://mybank.ibk.co.kr/uib/jsp/guest/gud/CGUD204004_i.jsp)
+- [IBK 공통 키보드 초기화](https://mybank.ibk.co.kr/uib/js/common_cert.js?20260827)
+- [IBK TransKey 입력기](https://mybank.ibk.co.kr/IBK/uib/sw/raon/Transkey/transkey.js?191107)
 - [Chrome 사이트 권한 설정](https://support.google.com/chrome/answer/114662?hl=ko)
 - [Chrome 로컬·루프백 네트워크 권한](https://developer.chrome.com/docs/modern-web-guidance/guides/security/local-network-access)
 - [Chromium 권한 이름 정의](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/third_party/blink/renderer/modules/permissions/permission_descriptor.idl)
@@ -476,6 +582,8 @@ python -m build
 - [ChromeDriver 프로필 재사용](https://developer.chrome.com/docs/chromedriver/capabilities)
 - [Chrome headless](https://developer.chrome.com/docs/automation-and-testing/headless)
 - [Selenium Chrome](https://www.selenium.dev/documentation/webdriver/browsers/chrome/)
+- [Selenium 입력 동작](https://www.selenium.dev/documentation/webdriver/elements/interactions/)
+- [Selenium 오류 안내](https://www.selenium.dev/documentation/webdriver/troubleshooting/errors/)
 - [Python zoneinfo](https://docs.python.org/3/library/zoneinfo.html)
 
 원본 MIT 저작권과 LICENSE는 유지했습니다. 유료 중개 API나 별도 서버는 사용하지 않으며,
