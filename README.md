@@ -23,7 +23,7 @@ IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 �
 python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-현재 개발 버전은 `0.5.0a7`이며 Python 3.10 이상이 필요합니다.
+현재 개발 버전은 `0.5.0a8`이며 Python 3.10 이상이 필요합니다.
 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
@@ -249,8 +249,31 @@ IBK 공개 키보드 스크립트에는 포커스 시 입력란을 비활성·�
 1~3배 사이의 비정수 이미지 배율도 정규화합니다. 인식 실패 시 `keypad_diagnostic`에
 고정된 `reason`, `image_size`, `image_format`을 제공해 크기·형식·문자 판독 실패를 구분합니다.
 사용자의 원본 캡처는 확인하지 못했으므로 보고된 오류가 같은 원인이라고 단정하지 않습니다.
-키패드 영역만 메모리에서 분석하며 이미지·숫자 배치·입력값을 진단에 넣거나 파일로 저장하지 않습니다. 자세한 범위는
+일반 조회는 키패드 영역만 메모리에서 분석하며 이미지·숫자 배치·입력값을 진단에 넣거나 파일로 저장하지 않습니다. 자세한 범위는
 [가상 키패드 입력](docs/ibk.md#가상-키패드-입력)에 설명합니다.
+
+### 키패드 인식이 계속 실패하는 경우
+
+`0.5.0a8`은 일반 traceback에도 인식 실패 분류와 이미지 크기·형식을 표시합니다.
+원본 이미지를 확인하려면 `main.py` 대신 다음 인증 없는 진단을 실행합니다.
+`--profile-dir`는 기존 조회에 사용한 전용 프로필 경로로 맞추세요.
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+uv run python -m simple_bank_korea.ibk diagnose-keypad \
+  --profile-dir ~/.local/share/ibk-query/chrome \
+  --save-image ibk-keypad-a8.png
+```
+
+이 명령은 세 입력란이 모두 비었는지 확인한 뒤 비밀번호 입력란을 클릭해 키패드만 검사합니다.
+숫자 입력이나 조회를 하지 않습니다. `--field birthday`로 생년월일 키패드를 선택할 수도 있습니다.
+`--save-image`를 지정하면 유효한 키패드 PNG를 인식 실패 때도 저장하고, 이미 있는 파일은 덮어쓰지 않습니다.
+전체 페이지나 계좌정보는 캡처하지 않으며 옵션을 생략하면 파일을 만들지 않습니다.
+
+JSON의 `status="keypad_recognized"`는 키패드 이미지에서 숫자 10개를 구분했다는 뜻입니다.
+실제 숫자 클릭·은행 인증·거래내역 수집 성공을 뜻하지 않습니다. 실패 시에는 JSON과,
+`image_saved=true`일 때 생성된 원본 PNG로 실제 Selenium 캡처를 확인할 수 있습니다.
+자세한 API와 결과 범위는 [인증 없는 키패드 진단](docs/ibk.md#인증-없는-키패드-진단)에 있습니다.
 
 상세 API·예외·검증 범위는 [기업은행 안내](docs/ibk.md)에 있습니다.
 실행 예제는 [examples/ibk_query.py](examples/ibk_query.py)이며,
@@ -322,6 +345,13 @@ python -m unittest discover -s tests_offline -v
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a8` — 인증 없는 키패드 진단
+
+- `diagnose_keypad()`와 `diagnose-keypad` CLI 추가: 빈 화면에서 키패드만 검사하고 숫자 입력·조회는 수행하지 않음
+- `--save-image`로 실제 Selenium 키패드 PNG만 선택 저장; 빈 입력란 확인 및 기존 파일 덮어쓰기 방지
+- 일반 traceback에도 허용된 실패 분류와 이미지 크기·형식 표시
+- 이미지 인식 기준은 유지; 사용자 환경의 원본 PNG 없이 판독 실패가 해결됐다고 판단하지 않음
 
 ### `0.5.0a7` — IBK 키패드 인식과 실패 진단 보완
 

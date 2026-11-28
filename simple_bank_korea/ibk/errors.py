@@ -103,6 +103,18 @@ class BrowserInteractionError(BankUnavailable):
             _safe_keypad_diagnostic(keypad_diagnostic) if keypad_diagnostic is not None else None
         )
 
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self.keypad_diagnostic is None:
+            return message
+        # The normal traceback must be useful without a diagnostic() wrapper.
+        # Re-sanitize here too: callers may mutate the public stored metadata.
+        context = _safe_keypad_diagnostic(self.keypad_diagnostic)
+        size = context["image_size"]
+        dimensions = f"{size[0]}x{size[1]}" if size is not None else "unknown"
+        image_format = context["image_format"] or "unknown"
+        return f"{message} [keypad: {context['reason']}; image: {dimensions} {image_format}]"
+
     def diagnostic(self) -> dict:
         result = super().diagnostic()
         if self.keypad_diagnostic is not None:

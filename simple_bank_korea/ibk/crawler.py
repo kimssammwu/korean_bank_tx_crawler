@@ -108,6 +108,19 @@ class IBKClient:
         with self._operation():
             return doctor(self.options, observe_seconds=observe_seconds, include_alert_text=include_alert_text)
 
+    def diagnose_keypad(self, *, field: str = "password", observe_seconds: float = 15,
+                        image_path: str | Path | None = None) -> dict[str, Any]:
+        """Inspect a blank secure keypad without entering digits or submitting.
+
+        An optional image_path saves only the keypad image. Diagnosis does not
+        change the client's authentication pause or confirm an account query.
+        """
+        with self._operation():
+            from .keypad_probe import inspect_keypad
+
+            return inspect_keypad(self.options, field=field, observe_seconds=observe_seconds,
+                                  image_path=image_path)
+
     def prepare_profile(self, *, wait_for_user: Callable[[], None] | None = None,
                         observe_seconds: float = 15, include_alert_text: bool = False) -> dict[str, Any]:
         """Keep a persistent GUI profile open until the user finishes setup.
@@ -190,6 +203,20 @@ def diagnose(*, headless: bool = False, profile_dir: str | Path | None = None,
     return IBKClient(headless=headless, profile_dir=profile_dir, timeout=timeout,
                      chrome_binary=chrome_binary, driver_path=driver_path).diagnose(
                          observe_seconds=observe_seconds, include_alert_text=include_alert_text)
+
+
+def diagnose_keypad(*, headless: bool = False, profile_dir: str | Path | None = None,
+                    timeout: float = 45, chrome_binary: str | None = None,
+                    driver_path: str | None = None, field: str = "password",
+                    observe_seconds: float = 15, image_path: str | Path | None = None) -> dict[str, Any]:
+    """Inspect an empty password/birthday keypad without account credentials.
+
+    image_path optionally saves the keypad image for local inspection. A
+    recognized keypad does not mean an account query or login has succeeded.
+    """
+    return IBKClient(headless=headless, profile_dir=profile_dir, timeout=timeout,
+                     chrome_binary=chrome_binary, driver_path=driver_path).diagnose_keypad(
+                         field=field, observe_seconds=observe_seconds, image_path=image_path)
 
 
 def prepare_profile(profile_dir: str | Path, *, wait_for_user: Callable[[], None] | None = None,

@@ -1,6 +1,6 @@
 # 기업은행 개인계좌 API
 
-상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a7`이며,
+상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a8`이며,
 검토일은 2026-11-28입니다.
 
 이 모듈은 기존 `get_transactions()` 호출 방식으로 IBK 개인 원화계좌를 조회하기 위한
@@ -36,6 +36,7 @@ uv run python -c "from importlib.metadata import version; print(version('korean-
 입력 단계별 오류 정보와 클릭 후 입력란 상태 확인은 `0.5.0a5`부터 제공됩니다.
 화면 이미지 기반 가상 키패드 입력은 `0.5.0a6`에서 `virtual_keypad=True`로 선택합니다.
 `0.5.0a7`은 인식 오류와 비정수 이미지 배율 처리를 보완하고 키패드 실패 분류를 제공합니다.
+`0.5.0a8`은 인증 없는 키패드 진단과 선택적 원본 PNG 저장, 일반 traceback의 실패 요약을 추가합니다.
 기존 PyPI 배포본과 이 포크를 구분하세요.
 
 Python 3.10 이상, Chrome/Chromium 및 맞는 ChromeDriver가 필요합니다.
@@ -471,7 +472,8 @@ uv sync --upgrade-package korean-bank-tx-crawler
 uv run python -c "from importlib.metadata import version; print(version('korean-bank-tx-crawler'))"
 ```
 
-이번 인식 수정이 포함된 버전은 `0.5.0a7` 이상입니다. `IBKClient`를 쓰는 경우에는 조회 메서드가 아닌
+비정수 배율 처리는 `0.5.0a7` 이상, 아래 인증 없는 키패드 진단은 `0.5.0a8` 이상에서 제공합니다.
+`IBKClient`를 쓰는 경우에는 조회 메서드가 아닌
 클라이언트를 만들 때 옵션을 지정합니다.
 
 ```python
@@ -539,14 +541,77 @@ client = IBKClient(
 `digit_ambiguous`는 숫자 후보 구분 실패, `image_changed_during_capture`는 캡처 중 이미지 변경입니다.
 이 정보에는 고정된 실패 분류와 크기·형식만 포함하며 이미지 URL·숫자 배치·입력값은 포함하지 않습니다.
 
+`0.5.0a8`부터는 `uv run main.py`처럼 일반 실행을 해도 예외 문구 끝에 요약이 붙습니다.
+아래 역시 형식 예시이며 실제 사용자 결과가 아닙니다.
+
+```text
+숫자 키패드 화면을 확실히 판독하지 못했습니다. [keypad: cell_shape_unrecognized; image: 372x288 PNG]
+```
+
 `0.5.0a6` 사용자가 보고한 최초 판독 실패는 첫 숫자 클릭 전 발생했습니다. 새 공개 캡처에서도
 기존 인식기의 거부를 재현해 로고 가장자리 색상 오인식을 수정했습니다.
 사용자가 실행한 원본 PNG는 확보하지 못했으므로 동일 원인인지 확정하지 않습니다.
 
+#### 인증 없는 키패드 진단
+
+`0.5.0a8`의 `diagnose_keypad()`는 같은 환경의 실제 Selenium 캡처와 인식 결과를 확인합니다.
+계좌번호·비밀번호·생년월일 값은 받지 않습니다. 기본 GUI 실행이며, 기존 조회와 같은
+Chrome 실행 파일·드라이버·전용 프로필을 사용해야 환경 차이를 줄일 수 있습니다.
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+uv run python -m simple_bank_korea.ibk diagnose-keypad \
+  --profile-dir ~/.local/share/ibk-query/chrome \
+  --save-image ibk-keypad-a8.png
+```
+
+`--profile-dir`는 기존 조회의 경로로 바꾸세요. 준비된 프로필이 없다면 먼저
+[전용 프로필 준비](#전용-프로필-준비)를 진행합니다. `--field birthday`는 생년월일 입력란을
+선택하는 옵션이며 생년월일 값을 전달하는 옵션이 아닙니다. `--headless`, `--chrome-binary`,
+`--driver-path`, `--timeout`, `--observe-seconds`도 지정할 수 있습니다.
+
+진단은 다음 범위만 실행합니다.
+
+1. 빠른조회 진입 화면과 `loopback-network` 권한을 확인합니다.
+2. 세 입력란이 모두 비었는지 확인하고 선택한 입력란을 클릭합니다.
+3. 보이는 키패드 요소만 원본 PNG로 캡처하고 기존 인식기로 분석합니다. 숫자 키는 누르지 않습니다.
+4. 선택 저장 전에도 입력란이 비었는지 확인하고 브라우저를 닫습니다. 조회 버튼은 누르지 않습니다.
+
+`--save-image`를 지정하면 인식에 실패해도 유효한 패널 PNG를 저장할 수 있습니다.
+기존 파일은 덮어쓰지 않으며, Linux/macOS에서는 소유자만 읽고 쓸 수 있는 권한으로 생성합니다.
+화면이 준비되지 않았거나, 입력란이 비어 있지 않거나, 유효한 PNG를 얻지 못하면 저장하지 않습니다.
+이미지 옵션을 생략하면 파일을 만들지 않습니다. PNG를 확인할 때는 변환·크기 조정하지 않은 원본을 사용하세요.
+
+Python API도 같은 동작을 제공합니다.
+
+```python
+import json
+from pathlib import Path
+from simple_bank_korea.ibk import diagnose_keypad
+
+result = diagnose_keypad(
+    profile_dir=Path.home() / ".local/share/ibk-query/chrome",
+    field="password",
+    image_path="ibk-keypad-a8.png",  # 선택: 생략하면 저장하지 않음
+)
+print(json.dumps(result, ensure_ascii=False, indent=2))
+```
+
+`IBKClient.diagnose_keypad()`에서도 사용할 수 있습니다. 동일 client의 작업 잠금을 사용하고
+이전 인증 오류의 중지 상태를 해제하지 않습니다.
+
+결과의 `scope="keypad_only"`, `credentials_submitted=false`, `submission_attempted=false`,
+`key_clicks=0`은 라이브러리가 실행한 진단 범위를 나타냅니다. `image_saved`는 파일 생성 여부입니다.
+`status="keypad_recognized"`, `recognized_digits=10`은 해당 이미지에서 숫자를 구분했다는 뜻이며,
+실제 입력이나 인증·거래내역 수집을 검증한 결과는 아닙니다. CLI는 인식 성공 시 0,
+진단 실패 상태 반환 시 20으로 종료하며 구성·저장 예외는 해당 오류의 종료 코드를 사용합니다.
+원인을 파악하려면 출력 JSON과, `image_saved=true`일 때 생성된 키패드 PNG가 필요합니다.
+
 #### 입력 정보와 검증 범위
 
-키패드 영역의 이미지와 숫자 배치는 메모리에서만 사용합니다. 전체 페이지나 입력값을 캡처해
-저장하지 않으며 이미지·숫자 배치·클릭한 숫자를 오류 진단에 넣지 않습니다.
+일반 조회는 키패드 영역의 이미지와 숫자 배치를 메모리에서만 사용합니다.
+인증 없는 `diagnose_keypad()`에서 이미지 저장을 명시한 경우에만 빈 입력 상태의 키패드 PNG를 저장합니다.
+전체 페이지나 입력값을 캡처해 저장하지 않으며 이미지·숫자 배치·클릭한 숫자를 오류 진단에 넣지 않습니다.
 표시 길이는 브라우저 안에서 계산하고, 암호화된 내부값이나 숨겨진 숫자 매핑을 읽어 입력하지 않습니다.
 키패드와 입력란의 `readonly`·`disabled` 속성을 해제하거나 은행 보안 함수를 직접 호출하지 않습니다.
 

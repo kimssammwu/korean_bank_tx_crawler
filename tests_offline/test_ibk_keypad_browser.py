@@ -51,6 +51,29 @@ def protected_driver(*, initial_readonly=False):
 
 
 class KeypadDiagnosticTests(unittest.TestCase):
+    def test_normal_traceback_includes_recognition_reason_and_image_dimensions(self):
+        error = BrowserInteractionError(
+            "Synthetic recognition failure",
+            keypad_diagnostic={"reason": "cell_shape_unrecognized", "image_size": [372, 288],
+                               "image_format": "PNG"},
+            stage="input.password.keypad.recognize", submission_attempted=False,
+        )
+        rendered = "".join(traceback.format_exception_only(type(error), error))
+        self.assertIn("[keypad: cell_shape_unrecognized; image: 372x288 PNG]", rendered)
+        self.assertEqual(error.diagnostic()["message"], str(error))
+
+    def test_traceback_revalidates_mutated_metadata_without_exposing_payloads(self):
+        private = "https://invalid.example/private-keypad-token"
+        error = BrowserInteractionError("Synthetic recognition failure", keypad_diagnostic={})
+        error.keypad_diagnostic.update({"reason": private, "image_size": [private, 193],
+                                       "image_format": private, "pixels": private})
+        rendered = "".join(traceback.format_exception_only(type(error), error))
+        self.assertIn("[keypad: unrecognized_keypad; image: unknown OTHER]", rendered)
+        self.assertNotIn(private, rendered)
+        error.keypad_diagnostic = private
+        self.assertIn("[keypad: unrecognized_keypad; image: unknown unknown]", str(error))
+        self.assertNotIn(private, str(error))
+
     def test_existing_browser_error_context_and_inheritance_are_preserved(self):
         error = BrowserInteractionError(
             "Synthetic browser failure", stage="input.password.focus",
