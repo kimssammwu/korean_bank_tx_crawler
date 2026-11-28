@@ -7,7 +7,7 @@
 
 이 저장소는 [promet99/korean_bank_tx_crawler](https://github.com/promet99/korean_bank_tx_crawler)를
 포크하여 **기업은행 개인계좌 조회를 실험적으로 추가한 버전**입니다.
-IBK의 실제 계좌 인증·수집과 headless 실행은 아직 검증하지 않았습니다.
+IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 검증하지 않았습니다.
 현재 조회 입력 화면 확인과 합성 데이터 기반 오프라인 검증을 완료했습니다.
 
 ## 지원 은행
@@ -23,7 +23,7 @@ IBK의 실제 계좌 인증·수집과 headless 실행은 아직 검증하지 �
 python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-현재 개발 버전은 `0.5.0a2`이며 Python 3.10 이상이 필요합니다.
+현재 개발 버전은 `0.5.0a3`이며 Python 3.10 이상이 필요합니다.
 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
@@ -217,6 +217,12 @@ python -m unittest discover -s tests_offline -v
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a3` — Agent 설치 안내 분류
+
+- `Agent가 설치되어 있지 않습니다`와 같은 명시적 설치 요구를 보안프로그램 관련 안내로 분류
+- 공식 빠른조회 스크립트에서 해당 안내를 IPinside LWS 설치 감지 실패로 확인
+- 실제 미설치·실행/연동 실패를 구분하도록 Ubuntu 공식 설치·실행 및 모드 비교 절차 추가
 
 ### `0.5.0a2` — 은행 안내창 진단 개선
 

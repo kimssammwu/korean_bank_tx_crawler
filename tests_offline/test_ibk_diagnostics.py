@@ -111,6 +111,29 @@ class AlertDiagnosticsTests(DiagnosticAssertions):
                 self.assertNotIn(text, repr(error))
         self.assertIsInstance(browser._alert_error(NOTICE), BankUnavailable)
 
+    def test_agent_install_notice_boundaries_and_existing_priority(self):
+        cases = (
+            ("에이전트가 설치되어 있지 않습니다.", "security_program_required", "security_program"),
+            ("AGENT가 설치되지 않았습니다.", "security_program_required", "security_program"),
+            ("Agent 설치가 필요합니다.", "security_program_required", "security_program"),
+            ("에이전트를 설치해 주세요.", "security_program_required", "security_program"),
+            ("User-Agent 정보입니다.", "bank_notice", "unknown"),
+            ("User-Agent가 설치되어 있지 않습니다.", "bank_notice", "unknown"),
+            ("User Agent 설치가 필요합니다.", "bank_notice", "unknown"),
+            ("Agent가 설치되어 있습니다.", "bank_notice", "unknown"),
+            ("Agent 설치가 완료되었습니다.", "bank_notice", "unknown"),
+            ("에이전트가 정상적으로 삭제되었습니다.", "bank_notice", "unknown"),
+            ("Agent 설치/삭제 방법 안내입니다.", "bank_notice", "unknown"),
+            ("Agent 설치가 필요하지 않습니다.", "bank_notice", "unknown"),
+            ("Agent가 설치되지 않아도 됩니다.", "bank_notice", "unknown"),
+            ("지원하지 않는 운영체제입니다. Agent 설치가 필요합니다.", "bank_notice", "unsupported_environment"),
+            ("비밀번호가 일치하지 않습니다. Agent 설치가 필요합니다.", "authentication_failed", "authentication"),
+        )
+        for text, status, kind in cases:
+            with self.subTest(text=text):
+                error = browser._alert_error(text)
+                self.assertEqual((error.code, error.alert["kind"]), (status, kind))
+
     def test_anonymous_id_is_stable_and_does_not_contain_notice_text(self):
         first = browser._alert_error(NOTICE, stage="probe")
         second = browser._alert_error(NOTICE)
@@ -206,6 +229,24 @@ class UnexpectedAlertFallbackTests(DiagnosticAssertions):
 
 
 class ProbeAndDoctorTests(DiagnosticAssertions):
+    def test_reported_missing_agent_notice_is_security_requirement_without_submission(self):
+        # Replay the reported wording with a fake driver, never a live bank session.
+        text = "Agent가 설치되어 있지 않습니다. 설치페이지로 이동하시겠습니까?"
+        driver = DiagnosticDriver()
+        driver.alert_text = text
+        driver.capabilities["browserVersion"] = "157.0.0.0"
+        with fake_open(driver):
+            result = ibk.diagnose(headless=True, observe_seconds=1, include_alert_text=True)
+        self.assertEqual((result["status"], result["alert"]["kind"], result["stage"]),
+                         ("security_program_required", "security_program", "probe"))
+        self.assertEqual(result["scope"], "entry_page_only")
+        self.assertFalse(result["credentials_submitted"])
+        self.assertTrue(result["headless"])
+        self.assertEqual(result["browser_version"], "157.0.0.0")
+        self.assertEqual(result["alert"]["text"], text)
+        self.assertEqual(result["fields"], [])
+        self.assert_no_input_or_capture(driver)
+
     def test_probe_generic_notice_keeps_stage_and_prevents_all_input(self):
         driver = DiagnosticDriver()
         driver.alert_text = NOTICE

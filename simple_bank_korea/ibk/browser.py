@@ -130,6 +130,13 @@ def _alert_error(text: str | None, *, include_alert_text: bool = False, stage: s
     """Classify notice text without placing it in exception args or tracebacks."""
     text = text if isinstance(text, str) else ""
     compact = re.sub(r"\s+", "", text)
+    # Match explicit missing/required Agent notices, not User-Agent metadata or
+    # completed installation/removal notices. The wording does not name a product.
+    agent_install_required = re.search(
+        r"(?<![a-z0-9_-])(?:agent|에이전트)(?:가|이|는|은|를|을)?"
+        r"(?:설치되어있지않습니다|설치되지않았습니다|설치가필요합니다|설치해야합니다|설치해주(?:세요|십시오))",
+        compact, re.IGNORECASE,
+    )
     if (re.search(r"(비밀번호|생년월일|주민|계좌).{0,35}(오류|다릅니다|불일치|틀렸|잘못|일치하지|올바르지)", compact)
             or any(term in compact for term in ("본인확인에실패", "인증에실패", "인증오류"))):
         kind, error_type = "authentication", AuthenticationError
@@ -137,7 +144,8 @@ def _alert_error(text: str | None, *, include_alert_text: bool = False, stage: s
     elif any(word in compact.lower() for word in ("지원하지않는운영체제", "지원되지않는운영체제", "지원하지않는브라우저", "지원되지않는브라우저", "브라우저를지원하지", "운영체제를지원하지", "unsupportedbrowser", "unsupportedoperatingsystem")):
         kind, error_type = "unsupported_environment", BankNotice
         message = "은행에서 지원 환경 관련 안내를 표시했습니다. 인증 없는 diagnose()로 내용을 확인하세요."
-    elif any(word in compact.lower() for word in ("프로그램설치", "프로그램을설치", "보안프로그램", "nprotect", "veraport", "ipinside", "touchen")):
+    elif (agent_install_required or
+          any(word in compact.lower() for word in ("프로그램설치", "프로그램을설치", "보안프로그램", "nprotect", "veraport", "ipinside", "touchen"))):
         kind, error_type = "security_program", SecurityProgramRequired
         message = "은행에서 보안프로그램 관련 안내를 표시했습니다. 공식 설치·실행 환경을 확인하세요."
     elif any(word in compact for word in ("서비스점검", "시스템점검", "점검시간", "점검중")):
