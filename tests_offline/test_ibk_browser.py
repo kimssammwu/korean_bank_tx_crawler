@@ -108,7 +108,8 @@ class FakeDriver:
         self.page_index += 1
 
     def _read_html(self, script):
-        return self.pages[self.page_index] if self.pages else "<body></body>"
+        page = self.pages[self.page_index] if self.pages else "<body></body>"
+        return page if isinstance(page, dict) else {"html": page, "view": {}}
 
     def _find_elements(self, by, value):
         if (by, value) == ("tag name", "body"):

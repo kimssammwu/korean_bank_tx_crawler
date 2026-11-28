@@ -1,6 +1,6 @@
 # 기업은행 개인계좌 API
 
-상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a12`이며,
+상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a13`이며,
 검토일은 2026-11-29입니다.
 
 이 모듈은 기존 `get_transactions()` 호출 방식으로 IBK 개인 원화계좌를 조회하기 위한
@@ -41,6 +41,7 @@ uv run python -c "from importlib.metadata import version; print(version('korean-
 `0.5.0a10`은 제공받은 이미지에서 확인한 얇은 숫자 `1` 모양을 기존 판정 기준으로 인식합니다.
 `0.5.0a11`은 실제 조회 실패에 사용된 패널 PNG의 명시적 저장과 거부 셀의 검사 정보를 추가합니다.
 `0.5.0a12`는 숫자 픽셀 수 하한을 기존 모양 판정 기준과 일치하도록 계산합니다.
+`0.5.0a13`은 제출 이후 원래 실패 사유와 값·텍스트 없는 결과 화면 구조를 진단에 보존합니다.
 기존 PyPI 배포본과 이 포크를 구분하세요.
 
 Python 3.10 이상, Chrome/Chromium 및 맞는 ChromeDriver가 필요합니다.
@@ -574,8 +575,8 @@ client = IBKClient(
 모양 오차 한도 0.27, 다음 숫자 후보와의 차이 0.16, 셀 위치·크기·픽셀 수 검사와
 숫자 0~9 각각 하나 및 로고 두 개의 배치 검사는 그대로입니다.
 
-이 변경은 관측한 픽셀 변형의 거부를 수정한 것입니다. 실제 실패한 249×193 PNG는 아직
-확보하지 못했으며, 첨부 이미지 판독과 생년월일 입력·은행 조회 성공은 별도로 검증해야 합니다.
+이 변경 당시 실제 실패한 249×193 PNG는 확보하지 못했습니다. 이후 실제 파일을 받아
+확인한 결과는 다음 절에 기록합니다. 이미지 판독과 생년월일 입력·은행 조회 성공은 구분합니다.
 
 #### 숫자의 어두운 픽셀 수 부족
 
@@ -583,8 +584,8 @@ client = IBKClient(
 `digit_geometry`, `dark_pixels=24`, `blue_pixels=0`, `bbox=[11,6,19,19]`를 보고했습니다.
 해당 셀의 폭 8·높이 13과 시작 위치는 모두 허용 범위입니다. 고정 최소 픽셀 수 25개에
 24개가 미달해 숫자 모양을 비교하기 전에 거부된 조건은 이 수치만으로 확인할 수 있습니다.
-실제 실패한 PNG 파일은 아직 제공되지 않았으므로 그 안의 숫자나 다음 모양 검사의 결과는
-확정하지 않습니다.
+이 진단을 받은 당시에는 원본 PNG가 없어 그 안의 숫자와 다음 모양 검사의 결과를
+확정하지 않았습니다.
 
 기존 공개 캡처의 숫자를 흰색과 혼합해 만든 검증 이미지에서도 같은 셀 번호·픽셀 수·경계를
 재현했습니다. 이 이미지의 모양 오차는 약 0.2258로 기존 한도 0.27 안에 있지만,
@@ -600,8 +601,13 @@ client = IBKClient(
 그대로입니다. 검증에서는 24·23픽셀의 올바른 모양은 통과하고, 같은 24픽셀·같은 경계의
 다른 모양 및 과하게 희미해진 22픽셀 모양은 `digit_shape`로 거부했습니다.
 
-사용자가 이미 저장한 PNG를 첨부하면 보고된 SHA256과 대조해 실제 파일을 검사할 수 있습니다.
-픽셀 수 하한 수정만으로 그 파일의 전체 숫자 배치나 은행 조회 성공을 확정하지 않습니다.
+이후 받은 249×193 PNG의 SHA256은
+`b486ee14a3e2d97276f231cd22498739e6aaffa272270f3a99aacd06832d5255`로
+기존 실패 로그와 일치했습니다. 이 원본에서 a11의 동일 거부를 재현했고, a12는 숫자 10개를
+모두 올바르게 구분했습니다. 셀 5는 실제로 숫자 `1`이며 기준 모양과의 거리 약 0.148148,
+다른 숫자와의 차이 약 0.551852로 기존 모양 기준도 통과합니다.
+회귀 테스트에는 계좌 입력값·버튼·로고가 없는 21×22 숫자 셀만 넣었습니다.
+이것은 실제 실패 파일의 판독 검증이며 은행 인증이나 거래내역 수집 성공 검증은 아닙니다.
 
 #### 실제 조회 실패 이미지 저장
 
@@ -852,6 +858,70 @@ except IBKError:
 생성합니다. 하루 1~2회 cron/systemd로 실행한다면 호출 앱에서 중지 상태를 저장해야 합니다.
 같은 비밀번호를 자동으로 반복 제출하는 재시도 루프는 넣지 마세요.
 
+### 제출 이후 원인 확인
+
+`QueryUnconfirmed`는 조회 버튼 클릭을 시도한 뒤 첫 정상 결과를 확인하지 못한 상태입니다.
+클릭 중 통신 실패도 이 예외가 될 수 있으므로, 은행이 요청을 받았거나 인증을 승인했다고
+해석하면 안 됩니다. `0.5.0a12`까지는 원래 파싱·계좌·기간 오류를 공통 문구로 가렸습니다.
+`0.5.0a13`부터 `error.diagnostic()`의 `cause`에 원래 오류의 고정된 분류와 단계를 남깁니다.
+일반 traceback에도 원인과 단계를 붙입니다. 원문 WebDriver 메시지나 페이지 내용은 출력하지 않습니다.
+
+| `cause.stage` | 확인 중이던 작업 |
+| --- | --- |
+| `submission.click` | 조회 버튼 클릭 |
+| `result.read` | 은행 위치·안내창 확인 또는 결과 DOM 읽기 |
+| `result.parse` | 거래 표·금액·날짜·건수 해석 |
+| `result.context` | 결과 계좌번호와 조회기간 대조 |
+| `result.wait` | 정상 결과 또는 다음 페이지로 바뀌기를 기다리다 시간 초과 |
+
+예를 들어 `unsupported_result`는 지원하는 거래 표를 찾지 못한 경우이고,
+`account_missing`, `account_mismatch`, `period_mismatch`는 각각 결과 계좌번호 미확인,
+계좌번호 불일치, 조회기간 불일치입니다. `cause.message`는 라이브러리 안의 고정 문구이며
+은행의 오류 문구를 그대로 복사한 값이 아닙니다.
+
+결과 DOM을 읽은 뒤 파싱·대조에서 실패했다면, 그 실패에 사용한 HTML과 같은 순간의
+`result_view`도 남습니다. 새 페이지를 열거나 화면을 다시 캡처하지 않습니다.
+이 필드는 다음 boolean과 0~100000 사이의 개수만 포함합니다.
+
+| 필드 | 의미 |
+| --- | --- |
+| `result_visible`, `grid_visible` | 알려진 결과 영역과 grid 영역의 표시 여부 |
+| `empty_visible`, `notice_visible` | 알려진 빈 결과 영역·은행 안내 영역의 표시 여부 |
+| `table_count`, `canvas_count` | 표시된 표·canvas 요소 개수 |
+| `canvas_table_count`, `canvas_row_count` | 표시된 canvas 내부 fallback 표 개수·tbody 행 수 |
+| `canvas_next_present`, `canvas_next_enabled` | fallback 표의 알려진 다음 페이지 버튼 존재·활성 여부 |
+
+이 구조 정보는 인증 성공, 정상 0건 또는 전체 거래 건수의 증거가 아닙니다.
+예를 들어 canvas 내부 행 수는 그 순간 DOM에 있는 행 수일 뿐 전체 거래 수가 아닙니다.
+알려진 영역이 없거나 새 구조로 바뀐 경우에는 `false`일 수 있습니다.
+클릭·DOM 읽기 실패처럼 결과 구조를 확보하지 못한 경우 `result_view`를 생략합니다.
+
+은행 안내와 조회 조건을 확인한 뒤 한 번의 수동 확인 실행이 필요할 때, 기존 프로젝트에서
+다음 명령으로 설치 버전과 JSON을 출력할 수 있습니다. `main.py` 자체를 한 번 실행하므로
+정상적으로 진행되면 원래 조회도 수행합니다. 이 명령에 자동 재시도는 없습니다.
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+uv run python - <<'PY'
+import json
+import runpy
+from importlib.metadata import version
+from simple_bank_korea.ibk import IBKError
+
+library_version = version("korean-bank-tx-crawler")
+print("library_version=" + library_version)
+try:
+    runpy.run_path("main.py", run_name="__main__")
+except IBKError as error:
+    print(json.dumps({**error.diagnostic(), "library_version": library_version},
+                     ensure_ascii=False, indent=2))
+    raise SystemExit(error.exit_code)
+PY
+```
+
+키패드 입력 이후의 실패이므로 `diagnose-keypad`를 다시 실행해도 이 결과 화면을 확인할 수 없습니다.
+진단을 공유할 때 전체 HTML, 계좌번호, 비밀번호, 생년월일이나 거래내역을 보낼 필요는 없습니다.
+
 ## 완결성 판정
 
 수집한 결과의 계좌번호와 조회기간을 요청값과 대조합니다. 입력 폼에 남은 값을 결과의
@@ -873,6 +943,11 @@ except IBKError:
 파서에는 합성 HTML의 canvas 내부 표 테스트가 있으나, 실제 브라우저에서 렌더링되지 않는
 canvas fallback 표는 추출 단계에서 제외될 수 있습니다. 실제 IBK canvas 결과 지원을
 검증했다는 뜻이 아닙니다. 실제 결과 화면을 확인한 뒤 필요한 구조를 추가해야 합니다.
+
+2026-11-29에 확인한 IBK 공개 RealGridJS 코드에는 canvas 안에 접근성 표를 생성하는 경로가
+있으며, 이 표는 기본 10행씩 표시하고 자체 다음 페이지 버튼을 사용합니다. 표를 추출하는
+것만으로 전체 거래 수집이 완료되는 것은 아닙니다. `result_view`는 이 구조가 해당 실패
+화면에 존재했는지 확인하는 단서이며, 이번 사용자 오류의 원인을 이 경로로 확정하지 않습니다.
 
 ## 지금까지 확인한 범위
 
@@ -926,6 +1001,8 @@ python -m build
 
 ## 출처
 
+- [IBK 공개 grid 초기화](https://mybank.ibk.co.kr/uib/js/realgrid_common.js?2017021016),
+  [RealGridJS 구현](https://mybank.ibk.co.kr/IBK/uib/sw/realgrid/RealGridJs/scripts/realgridjs.1.1.23.min.js?2017041900): 접근성 표와 내부 페이지 구조 확인
 - [기반 프로젝트의 공통 API](https://github.com/promet99/korean_bank_tx_crawler/blob/c77a1f7c1980be4a8867deb0fa63bdac3bb6905a/simple_bank_korea/__init__.py)
 - [과거 IBK Selenium 예제](https://github.com/Alghost/maso-ibk-bank/blob/3d811251871b9828005d6d7f5180f697ba22f935/maso.py): 입력 이름과 경로 조사 단서, 구형 파서는 재사용하지 않음
 - [IBK 개인 빠른조회](https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10/qcs1010/PQCS101000_i.jsp)

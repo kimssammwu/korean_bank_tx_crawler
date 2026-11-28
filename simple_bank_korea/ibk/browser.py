@@ -21,7 +21,8 @@ from urllib.parse import urlsplit
 
 from ._credentials import Credentials
 from .errors import (AuthenticationError, BankNotice, BankUnavailable, BrowserInteractionError, BrowserPermissionRequired, ConfigurationError,
-                     IBKError, IncompleteResult, ParseError, QueryUnconfirmed, SecurityProgramRequired)
+                     IBKError, IncompleteResult, ParseError, QueryUnconfirmed, SecurityProgramRequired,
+                     _query_failure_cause, _safe_result_view)
 from .models import KST, Snapshot
 from .validation import validate_snapshot
 
@@ -464,12 +465,33 @@ def _choose_all_transactions(driver) -> None:
         candidates[0].click()
 
 
-def _result_html(driver) -> str:
+def _result_snapshot(driver) -> tuple[str, dict]:
     # Keep result metadata, pager semantics and alert roles together. Remove
     # form values and CSS-hidden nodes in an in-memory clone, never the live DOM.
-    return driver.execute_script("""
+    # Structural flags are captured in the same operation as the parsed HTML;
+    # they contain no page text, field values, amounts, URLs or raw markup.
+    snapshot = driver.execute_script("""
       const visible = e => !!(e.getClientRects().length) &&
         getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+      const shown = selector => Array.from(document.querySelectorAll(selector)).filter(visible);
+      const bounded = count => Math.min(100000, count);
+      const canvases = shown('canvas');
+      const fallbackTables = canvases.flatMap(canvas => Array.from(canvas.querySelectorAll('table')));
+      const nextButtons = fallbackTables.flatMap(table => Array.from(table.querySelectorAll('tfoot button')))
+        .filter(button => (button.getAttribute('aria-label') || button.getAttribute('title') ||
+          button.textContent || '').trim().toLowerCase() === 'next page');
+      const view = {
+        result_visible: shown('#result_area').length > 0,
+        grid_visible: shown('#grid_area').length > 0,
+        empty_visible: shown('#no_data').length > 0,
+        notice_visible: shown('#ibk_layer_alert, #ibk_layer_err_pop, #n_attention, #n_attentionPop1, #n_attention2').length > 0,
+        table_count: bounded(shown('table').length),
+        canvas_count: bounded(canvases.length),
+        canvas_table_count: bounded(fallbackTables.length),
+        canvas_row_count: bounded(fallbackTables.reduce((count, table) => count + table.querySelectorAll('tbody tr').length, 0)),
+        canvas_next_present: nextButtons.length > 0,
+        canvas_next_enabled: nextButtons.some(button => !button.disabled && button.getAttribute('aria-disabled') !== 'true')
+      };
       const clone = document.body.cloneNode(true);
       const original = Array.from(document.body.querySelectorAll('*'));
       const copied = Array.from(clone.querySelectorAll('*'));
@@ -477,8 +499,11 @@ def _result_html(driver) -> str:
       for (let i = original.length - 1; i >= 0; i--) {
         if (omit.has(original[i].tagName) || !visible(original[i])) copied[i].remove();
       }
-      return clone.outerHTML;
+      return {html: clone.outerHTML, view};
     """)
+    if type(snapshot) is not dict or type(snapshot.get("html")) is not str:
+        raise BrowserInteractionError("조회 결과 화면을 읽는 중 예상한 응답을 받지 못했습니다.")
+    return snapshot["html"], _safe_result_view(snapshot.get("view"))
 
 
 def validate_page_context(page, credentials: Credentials, start: date, end: date) -> None:
@@ -501,19 +526,33 @@ def _read_result(driver, credentials: Credentials, start: date, end: date,
     from .parser import parse_page
     deadline = time.monotonic() + timeout
     last_error = None
+    last_view = None
     while time.monotonic() < deadline:
-        _ensure_bank_page(driver)
+        with _browser_step(driver, "result.read"):
+            _ensure_bank_page(driver)
+        result_view = None
         try:
-            page = parse_page(_result_html(driver))
-            validate_page_context(page, credentials, start, end)
+            with _browser_step(driver, "result.read"):
+                html, result_view = _result_snapshot(driver)
+            last_view = result_view
+            with _browser_step(driver, "result.parse"):
+                page = parse_page(html)
+            with _browser_step(driver, "result.context"):
+                validate_page_context(page, credentials, start, end)
             if previous is None or _signature(page) != previous:
                 return page
+            # A valid but unchanged page supersedes an earlier transient parse
+            # failure. The eventual timeout must describe this current state.
+            last_error = None
         except (ParseError, IncompleteResult) as error:
+            error._result_view = result_view
             last_error = error
         time.sleep(0.5)
     if last_error:
         raise last_error
-    raise IncompleteResult("조회 결과 또는 페이지 변경을 확인하지 못했습니다.")
+    error = IncompleteResult("조회 결과 또는 페이지 변경을 확인하지 못했습니다.", stage="result.wait")
+    error._result_view = last_view
+    raise error
 
 
 def _next_page(driver) -> None:
@@ -584,7 +623,8 @@ def _collect(driver, credentials: Credentials, start: date, end: date, *,
     try:
         progress.submission_attempted = True
         with _browser_step(driver, "submission"):
-            buttons[0].click()  # Exactly one authentication submission per invocation.
+            with _browser_step(driver, "submission.click"):
+                buttons[0].click()  # Exactly one authentication submission per invocation.
             page = _read_result(driver, credentials, start, end, timeout)
     except AuthenticationError as error:
         error.stage = "submission"
@@ -593,7 +633,8 @@ def _collect(driver, credentials: Credentials, start: date, end: date, *,
         raise QueryUnconfirmed(
             "조회 제출 이후 정상 결과를 확인하지 못했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.",
             alert=error.alert, stage="submission", webdriver_error=error.webdriver_error,
-            field_state=error.field_state,
+            field_state=error.field_state, cause=_query_failure_cause(error),
+            result_view=getattr(error, "_result_view", None),
         ) from None
     first = page
     rows = list(page.transactions)
