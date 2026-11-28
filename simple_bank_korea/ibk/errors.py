@@ -1,8 +1,25 @@
+from __future__ import annotations
+
+
 class IBKError(Exception):
-    """An error with a safe, fixed diagnostic message (no bank/secret payload)."""
+    """A fixed message with context; raw notices require credential-free opt-in."""
 
     code = "ibk_error"
     exit_code = 1
+
+    def __init__(self, message: str, *, alert: dict[str, str] | None = None, stage: str | None = None):
+        super().__init__(message)
+        self.alert = dict(alert) if alert is not None else None
+        self.stage = stage
+
+    def diagnostic(self) -> dict:
+        """Structured context; normal collection never attaches raw alert text."""
+        result = {"status": self.code, "message": str(self)}
+        if self.stage is not None:
+            result["stage"] = self.stage
+        if self.alert is not None:
+            result["alert"] = dict(self.alert)
+        return result
 
 
 class ConfigurationError(IBKError):
@@ -33,6 +50,11 @@ class IncompleteResult(IBKError):
 class BankUnavailable(IBKError):
     code = "bank_unavailable"
     exit_code = 14
+
+
+class BankNotice(BankUnavailable):
+    code = "bank_notice"
+    exit_code = 18
 
 
 class AuthenticationPaused(IBKError):

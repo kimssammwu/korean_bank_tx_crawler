@@ -211,8 +211,9 @@ class ProbeTests(unittest.TestCase):
         context.__enter__.return_value = driver
         options = browser.BrowserOptions(profile_dir=Path("unused-fake-profile"), headless=True)
         actual_probe = browser.probe_page
-        def offline_probe(target, *, seconds):
-            return actual_probe(target, seconds=seconds, clock=driver.clock.now, sleep=driver.clock.sleep)
+        def offline_probe(target, *, seconds, include_alert_text=False):
+            return actual_probe(target, seconds=seconds, clock=driver.clock.now, sleep=driver.clock.sleep,
+                                include_alert_text=include_alert_text)
         with patch.object(browser, "open_browser", return_value=context), \
                 patch.object(browser, "probe_page", side_effect=offline_probe):
             result = browser.doctor(options, observe_seconds=1)

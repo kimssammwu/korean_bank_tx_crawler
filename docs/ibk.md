@@ -1,6 +1,7 @@
 # 기업은행 개인계좌 API
 
-상태: **실험적 구현, 실계좌 수집 미검증**. 검토일은 2026-11-28입니다.
+상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a2`이며,
+검토일은 2026-11-28입니다.
 
 이 모듈은 기존 `get_transactions()` 호출 방식으로 IBK 개인 원화계좌를 조회하기 위한
 구현입니다. 유료 API 계약, DB, 설정 파일, 예약 실행기에 의존하지 않습니다.
@@ -9,8 +10,29 @@ IBK의 빠른조회 서비스에 등록한 본인 계좌를 대상으로 합니�
 ## 설치와 API
 
 ```bash
-python -m pip install "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
+python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
+
+**uv 프로젝트**에서는 프로젝트 디렉터리에서 이 Git 소스를 의존성으로 등록하거나 갱신합니다.
+
+```bash
+uv add --upgrade-package korean-bank-tx-crawler "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
+```
+
+이 Git 소스가 이미 프로젝트 의존성에 등록되어 있다면 다음 명령으로 갱신할 수 있습니다.
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+```
+
+`uv pip install`로만 설치한 경우에는 먼저 위의 `uv add`로 프로젝트 의존성에 등록하세요.
+설치된 버전은 프로젝트 환경에서 확인합니다.
+
+```bash
+uv run python -c "from importlib.metadata import version; print(version('korean-bank-tx-crawler'))"
+```
+
+진단 안내문 옵션은 `0.5.0a2`부터 제공됩니다. 기존 PyPI 배포본과 이 포크를 구분하세요.
 
 Python 3.10 이상, Chrome/Chromium 및 맞는 ChromeDriver가 필요합니다.
 Selenium Manager가 드라이버를 준비할 수 있으며, 별도로 설치한 드라이버도 지정할 수 있습니다.
@@ -108,20 +130,75 @@ for transaction in snapshot.transactions:
 ### 인증 없는 진단
 
 ```python
+import json
 from simple_bank_korea.ibk import diagnose
 
-result = diagnose(observe_seconds=15)
+result = diagnose(headless=True, observe_seconds=15)
+print(json.dumps(result, ensure_ascii=False, indent=2))
 ```
 
 계좌정보 없이 페이지를 열고 기본 15초간 지연된 보안프로그램 안내를 관찰합니다.
-반환값의 `scope`는 `entry_page_only`입니다.
+진단은 입력란 속성을 바꾸거나 인증정보를 입력·제출하지 않습니다. 오류가 발생했던 실행의
+`headless` 값을 유지해 먼저 진단하세요. **`BankUnavailable`만으로 headless가 원인이라고
+판단할 수 없습니다.** 화면 표시 모드와의 비교도 인증 없는 진단으로 할 수 있습니다.
 
-- `form_visible`: 세 입력란을 확인함. 인증·조회 성공의 증거가 아님.
-- `security_program_required`: 공식 보안프로그램 설치 페이지 또는 안내를 확인함.
+| 필드 | 의미 |
+| --- | --- |
+| `scope` | 항상 `entry_page_only`. 진입 화면만 확인한 결과 |
+| `credentials_submitted` | 항상 `False`. 진단에서 인증정보를 제출하지 않음 |
+| `status` | 입력 폼, 설치 요구, 은행 안내 또는 접근 실패 상태 |
+| `stage` | `browser_start`, `navigation`, `probe` 중 관찰·오류 발생 단계 |
+| `alert.kind` | 안내창이 있을 때 문구에서 분류한 종류 |
+| `alert.id` | 안내문 비교용 식별값. 은행이 제공한 오류 코드는 아님 |
+| `alert.text` | 명시적으로 요청한 경우에만 포함하는 안내문 |
+| `readonly_fields` | 정상 키보드 입력을 허용하지 않는 입력란 목록 |
+| `browser_version`, `headless` | 진단에 사용한 브라우저 버전과 실행 모드 |
+
+주요 `status`는 다음과 같습니다.
+
+- `form_visible`: 세 입력란을 확인함. **인증·거래조회 성공을 뜻하지 않음**.
+- `security_program_required`: 보안프로그램 설치 페이지 또는 관련 안내를 확인함.
 - `not_ready`: 지원하는 입력 구조를 확인하지 못함.
-- `readonly_fields`: 정상 키보드 입력을 허용하지 않는 입력란 목록.
+- `bank_notice`: 지원 환경·점검 또는 분류되지 않은 은행 안내창이 표시됨.
+- `authentication_failed`: 인증 관련 문구의 안내창이 표시됨. 이 진단이 인증정보를 제출했다는 뜻은 아님.
+- `bank_unavailable`: 브라우저 시작, 통신 또는 예상한 은행 페이지 접근에 실패함.
 
-진단은 입력란 속성을 바꾸거나 인증정보를 넣지 않습니다.
+안내창이 있을 때 `alert.kind`는 `authentication`, `security_program`,
+`unsupported_environment`, `maintenance`, `unknown` 중 하나입니다. 문구에 따른 분류이므로
+실제 원인을 확정하는 값은 아닙니다. 안내창이 없으면 `alert` 필드도 없을 수 있습니다.
+옵션 형식이나 로컬 구성 문제 등은 `ConfigurationError` 예외로 전달될 수 있습니다.
+
+#### 안내문 원문이 필요한 경우
+
+기본 진단은 안내문 원문을 숨깁니다. 원인 확인에 문구가 필요하면 **인증 없는 진단에만**
+`include_alert_text=True`를 명시합니다.
+
+```python
+result = diagnose(headless=True, include_alert_text=True)
+print(json.dumps(result, ensure_ascii=False, indent=2))
+```
+
+**이 옵션은 개인정보 마스킹 기능이 아닙니다.** `alert.text`에는 일부 제어문자를 제거하고
+최대 2,000자로 제한한 안내문이 들어갑니다. 개인정보나 식별 정보가 남을 수 있으므로,
+채팅·이슈 등에 결과를 공유하기 전에 내용을 직접 확인하세요. 일반 거래 조회에서는
+`include_alert_text`를 받지 않으며, 원문을 예외 메시지에 넣지 않습니다.
+
+저장소의 실행 예제에서도 진단과 조회를 구분합니다.
+
+```bash
+# 인증 없는 진단: 기본값은 안내문 원문 숨김
+python examples/ibk_query.py --headless
+
+# 인증 없는 진단: 안내문 원문 포함
+python examples/ibk_query.py --headless --include-alert-text
+```
+
+`--query`와 `--include-alert-text`를 함께 지정하면 인자 처리 단계에서 오류로 종료합니다.
+이 경우 브라우저를 생성하거나 인증정보를 입력받지 않습니다.
+
+같은 client가 인증 오류로 중지돼 있어도 `client.diagnose()`로 진입 화면을 점검할 수 있습니다.
+**진단은 인증 중지 상태를 해제하지 않습니다.** `form_visible`이 나와도 조회를 자동 재개하지
+않으며, 원인을 확인한 호출자가 명시적으로 `client.resume_auth()`를 호출해야 합니다.
 
 ## 실패 처리
 
@@ -156,8 +233,13 @@ except IBKError:
 | `AuthenticationPaused` | 동일 client가 이전 오류로 중지됨 |
 | `IncompleteResult` | 총건수·페이지·계좌·기간 확인 실패 또는 일부 결과 |
 | `ParseError` | 지원하지 않는 표, 부정확한 행, 날짜·금액 오류 |
-| `BankUnavailable` | 브라우저 시작, 통신, 서비스 안내 문제 |
+| `BankUnavailable` | 브라우저 시작, 통신 또는 은행 페이지 접근 문제 |
+| `BankNotice` | 지원 환경·점검·기타 은행 안내창. `BankUnavailable`의 하위 타입 |
 | `RunAlreadyActive` | 동일 client의 겹치는 작업 |
+
+`error.diagnostic()`으로 예외의 `status`, `message`와 제공된 `stage`, `alert` 정보를
+사전 형태로 받을 수 있습니다. 일반 조회의 안내문 정보에는 종류와 식별값을 포함하며
+원문은 포함하지 않습니다. `BankNotice`는 기존 `except BankUnavailable`에서도 잡힙니다.
 
 한 호출에서 최초 인증 제출은 한 번입니다. `AuthenticationError` 또는 `QueryUnconfirmed`를
 받은 client는 메모리에서 중지되고, 이후 조회는 브라우저를 시작하기 전에 거부합니다.

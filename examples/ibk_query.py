@@ -1,4 +1,8 @@
-"""Default: credentials-free diagnosis. --query explicitly performs one inquiry."""
+"""Default: credentials-free diagnosis. --query explicitly performs one inquiry.
+
+--include-alert-text prints an optional, length-limited bank notice during
+diagnosis only. It does not mask personal information; review before sharing.
+"""
 from __future__ import annotations
 
 import argparse
@@ -23,14 +27,18 @@ def secret(prompt: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--query", action="store_true", help="본인 계좌로 한 번 조회(실계좌 동작 미검증)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--query", action="store_true", help="본인 계좌로 한 번 조회(실계좌 동작 미검증)")
+    mode.add_argument("--include-alert-text", action="store_true",
+                      help="인증 없는 진단에 안내문 원문 포함(개인정보 마스킹 아님; 공유 전 확인)")
     parser.add_argument("--days", type=int, default=30)
     parser.add_argument("--headless", action="store_true", help="실계좌 호환성 미검증")
     args = parser.parse_args()
     try:
         client = IBKClient(headless=args.headless)
         if not args.query:
-            print(json.dumps(client.diagnose(), ensure_ascii=False, indent=2))
+            print(json.dumps(client.diagnose(include_alert_text=args.include_alert_text),
+                             ensure_ascii=False, indent=2))
             return 0
         snapshot = client.get_snapshot(
             bank_num=secret("계좌번호: "), birthday=secret("생년월일(YYMMDD): "),
@@ -44,7 +52,7 @@ def main() -> int:
         }, ensure_ascii=False, indent=2))
         return 0
     except IBKError as error:
-        print(json.dumps({"status": error.code, "message": str(error)}, ensure_ascii=False))
+        print(json.dumps(error.diagnostic(), ensure_ascii=False, indent=2))
         return error.exit_code
     except KeyboardInterrupt:
         return 130

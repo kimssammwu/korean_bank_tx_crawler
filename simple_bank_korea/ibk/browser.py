@@ -5,12 +5,13 @@ must fail closed instead of being written as a successful empty statement.
 """
 from __future__ import annotations
 
-import re
-import time
+import hashlib
 import math
 import os
+import re
 import stat
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
@@ -19,7 +20,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from ._credentials import Credentials
-from .errors import (AuthenticationError, BankUnavailable, ConfigurationError,
+from .errors import (AuthenticationError, BankNotice, BankUnavailable, ConfigurationError,
                      IBKError, IncompleteResult, ParseError, QueryUnconfirmed, SecurityProgramRequired)
 from .models import KST, Snapshot
 from .validation import validate_snapshot
@@ -95,6 +96,9 @@ def open_browser(options: BrowserOptions):
     chrome_options = webdriver.ChromeOptions()
     chrome_options.add_argument("--user-data-dir=" + str(profile))
     chrome_options.add_argument("--window-size=1280,900")
+    # Preserve unexpected notices instead of letting WebDriver accept/dismiss
+    # one automatically before we can classify it.
+    chrome_options.set_capability("unhandledPromptBehavior", "ignore")
     if options.headless:
         chrome_options.add_argument("--headless=new")
     if options.binary:
@@ -107,7 +111,10 @@ def open_browser(options: BrowserOptions):
         yield driver
     except IBKError:
         raise
-    except Exception:
+    except Exception as error:
+        from selenium.common.exceptions import UnexpectedAlertPresentException
+        if isinstance(error, UnexpectedAlertPresentException):
+            raise _alert_error(_unexpected_alert_text(driver, error)) from None
         raise BankUnavailable("브라우저 실행 또는 통신에 실패했습니다.") from None
     finally:
         if driver is not None:
@@ -119,23 +126,62 @@ def open_browser(options: BrowserOptions):
             temporary_profile.cleanup()
 
 
-def _check_alert(driver) -> None:
-    from selenium.common.exceptions import NoAlertPresentException
+def _alert_error(text: str | None, *, include_alert_text: bool = False, stage: str | None = None) -> IBKError:
+    """Classify notice text without placing it in exception args or tracebacks."""
+    text = text if isinstance(text, str) else ""
+    compact = re.sub(r"\s+", "", text)
+    if (re.search(r"(비밀번호|생년월일|주민|계좌).{0,35}(오류|다릅니다|불일치|틀렸|잘못|일치하지|올바르지)", compact)
+            or any(term in compact for term in ("본인확인에실패", "인증에실패", "인증오류"))):
+        kind, error_type = "authentication", AuthenticationError
+        message = "은행에서 인증 관련 안내를 표시했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요."
+    elif any(word in compact.lower() for word in ("지원하지않는운영체제", "지원되지않는운영체제", "지원하지않는브라우저", "지원되지않는브라우저", "브라우저를지원하지", "운영체제를지원하지", "unsupportedbrowser", "unsupportedoperatingsystem")):
+        kind, error_type = "unsupported_environment", BankNotice
+        message = "은행에서 지원 환경 관련 안내를 표시했습니다. 인증 없는 diagnose()로 내용을 확인하세요."
+    elif any(word in compact.lower() for word in ("프로그램설치", "프로그램을설치", "보안프로그램", "nprotect", "veraport", "ipinside", "touchen")):
+        kind, error_type = "security_program", SecurityProgramRequired
+        message = "은행에서 보안프로그램 관련 안내를 표시했습니다. 공식 설치·실행 환경을 확인하세요."
+    elif any(word in compact for word in ("서비스점검", "시스템점검", "점검시간", "점검중")):
+        kind, error_type = "maintenance", BankNotice
+        message = "은행에서 점검 관련 안내를 표시했습니다. 인증 없는 diagnose()로 내용을 확인하세요."
+    else:
+        kind, error_type = "unknown", BankNotice
+        message = "은행 안내창이 표시됐습니다. diagnose(include_alert_text=True)로 인증 없이 내용을 확인하세요."
+    alert = {"kind": kind, "id": hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]}
+    if include_alert_text is True:
+        # Only credential-free diagnosis requests this. The text may still
+        # contain personal information: this is opt-in, not claimed redaction.
+        alert["text"] = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)[:2000]
+    return error_type(message, alert=alert, stage=stage)
+
+
+def _unexpected_alert_text(driver, error) -> str | None:
+    """Use preserved exception text, or read a remaining notice once if absent."""
+    from selenium.common.exceptions import UnexpectedAlertPresentException, WebDriverException
+    if isinstance(error.alert_text, str) and error.alert_text:
+        return error.alert_text
+    if driver is None:
+        return None
+    try:
+        return driver.switch_to.alert.text
+    except UnexpectedAlertPresentException as followup:
+        return followup.alert_text
+    except WebDriverException:
+        return None
+
+
+def _check_alert(driver, *, include_alert_text: bool = False) -> None:
+    from selenium.common.exceptions import NoAlertPresentException, UnexpectedAlertPresentException
     try:
         text = driver.switch_to.alert.text
     except NoAlertPresentException:
         return
-    compact = re.sub(r"\s+", "", text)
-    if (re.search(r"(비밀번호|생년월일|주민|계좌).{0,35}(오류|다릅니다|불일치|틀렸|잘못|일치하지|올바르지)", compact)
-            or any(term in compact for term in ("본인확인에실패", "인증에실패", "인증오류"))):
-        raise AuthenticationError("은행에서 인증 오류를 알렸습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.")
-    if any(word in text for word in ("프로그램 설치", "보안프로그램", "nProtect")):
-        raise SecurityProgramRequired("은행에서 보안프로그램 설치를 요구했습니다.")
-    raise BankUnavailable("은행 안내창이 표시됐습니다. 일반 브라우저에서 확인하세요.")
+    except UnexpectedAlertPresentException as error:
+        text = _unexpected_alert_text(driver, error)
+    raise _alert_error(text, include_alert_text=include_alert_text) from None
 
 
-def _ensure_bank_page(driver) -> None:
-    _check_alert(driver)
+def _ensure_bank_page(driver, *, include_alert_text: bool = False) -> None:
+    _check_alert(driver, include_alert_text=include_alert_text)
     body = driver.find_elements("tag name", "body")
     text = body[0].text if body else ""
     state = classify_location(driver.current_url, text)
@@ -156,25 +202,33 @@ def _find_field(driver, name: str):
 
 
 def probe_page(driver, *, seconds: float = 15, clock: Callable[[], float] = time.monotonic,
-               sleep: Callable[[float], None] = time.sleep) -> dict:
+               sleep: Callable[[float], None] = time.sleep, include_alert_text: bool = False) -> dict:
     """Observe long enough to detect delayed install redirects; never authenticate."""
+    from selenium.common.exceptions import UnexpectedAlertPresentException
+    if type(include_alert_text) is not bool:
+        raise ConfigurationError("include_alert_text는 bool이어야 합니다.")
     deadline = clock() + seconds
     latest = {"scope": "entry_page_only", "status": "not_ready", "fields": [], "readonly_fields": []}
     while True:
         try:
-            _ensure_bank_page(driver)
-        except SecurityProgramRequired:
-            return {**latest, "status": "security_program_required", "fields": [], "readonly_fields": []}
-        fields, readonly = [], []
-        for label, name in FIELD_NAMES.items():
-            try:
-                element = _find_field(driver, name)
-            except ParseError:
-                continue
-            if element.is_enabled():
-                fields.append(label)
-            if element.get_attribute("readonly") is not None:
-                readonly.append(label)
+            _ensure_bank_page(driver, include_alert_text=include_alert_text)
+            fields, readonly = [], []
+            for label, name in FIELD_NAMES.items():
+                try:
+                    element = _find_field(driver, name)
+                except ParseError:
+                    continue
+                if element.is_enabled():
+                    fields.append(label)
+                if element.get_attribute("readonly") is not None:
+                    readonly.append(label)
+        except SecurityProgramRequired as error:
+            return {**latest, **error.diagnostic(), "stage": "probe", "fields": [], "readonly_fields": []}
+        except UnexpectedAlertPresentException as error:
+            raise _alert_error(_unexpected_alert_text(driver, error), include_alert_text=include_alert_text, stage="probe") from None
+        except IBKError as error:
+            error.stage = "probe"
+            raise
         latest = {**latest, "status": "form_visible" if len(fields) == 3 else "not_ready",
                   "fields": fields, "readonly_fields": readonly}
         if clock() >= deadline:
@@ -182,16 +236,35 @@ def probe_page(driver, *, seconds: float = 15, clock: Callable[[], float] = time
         sleep(min(0.5, max(0, deadline - clock())))
 
 
-def doctor(options: BrowserOptions, *, observe_seconds: float = 15) -> dict:
+def _navigate(driver, *, include_alert_text: bool = False) -> None:
+    from selenium.common.exceptions import UnexpectedAlertPresentException
+    try:
+        driver.get(QUICK_URL)
+    except UnexpectedAlertPresentException as error:
+        raise _alert_error(_unexpected_alert_text(driver, error), include_alert_text=include_alert_text, stage="navigation") from None
+
+
+def doctor(options: BrowserOptions, *, observe_seconds: float = 15, include_alert_text: bool = False) -> dict:
     if type(observe_seconds) not in (int, float) or not math.isfinite(observe_seconds) or not 1 <= observe_seconds <= 60:
         raise ConfigurationError("관찰 시간은 1~60초 사이여야 합니다.")
-    with open_browser(options) as driver:
-        driver.get(QUICK_URL)
-        result = probe_page(driver, seconds=observe_seconds)
-        result["browser_version"] = driver.capabilities.get("browserVersion", "unknown")
-        result["checked_at"] = datetime.now(KST).isoformat()
-        result["headless"] = options.headless
-        return result
+    if type(include_alert_text) is not bool:
+        raise ConfigurationError("include_alert_text는 bool이어야 합니다.")
+    validate_options(options)
+    version, stage = "unknown", "browser_start"
+    try:
+        with open_browser(options) as driver:
+            version = driver.capabilities.get("browserVersion", "unknown")
+            stage = "navigation"
+            _navigate(driver, include_alert_text=include_alert_text)
+            stage = "probe"
+            result = probe_page(driver, seconds=observe_seconds, include_alert_text=include_alert_text)
+    except ConfigurationError:
+        raise
+    except IBKError as error:
+        result = {"fields": [], "readonly_fields": [], **error.diagnostic()}
+    return {**result, "scope": "entry_page_only", "credentials_submitted": False,
+            "stage": result.get("stage", stage), "browser_version": version,
+            "checked_at": datetime.now(KST).isoformat(), "headless": options.headless}
 
 
 def _select_date(driver, prefix: str, value: date) -> None:
@@ -284,10 +357,10 @@ def collect(driver, credentials: Credentials, start: date, end: date, *, timeout
     credentials.validate()
     if type(start) is not date or type(end) is not date or end < start:
         raise ConfigurationError("조회 종료일이 시작일보다 이릅니다.")
-    driver.get(QUICK_URL)
+    _navigate(driver)
     probe = probe_page(driver)
     if probe["status"] == "security_program_required":
-        raise SecurityProgramRequired("IBK 공식 보안프로그램 실행 환경을 먼저 확인하세요.")
+        raise SecurityProgramRequired("IBK 공식 보안프로그램 실행 환경을 먼저 확인하세요.", alert=probe.get("alert"), stage="probe")
     if probe["status"] != "form_visible":
         raise ParseError("조회 화면의 입력 구조를 확인하지 못했습니다.")
     if probe["readonly_fields"]:
@@ -310,9 +383,18 @@ def collect(driver, credentials: Credentials, start: date, end: date, *, timeout
     try:
         buttons[0].click()  # Exactly one authentication submission per invocation.
         page = _read_result(driver, credentials, start, end, timeout)
-    except AuthenticationError:
+    except AuthenticationError as error:
+        error.stage = "submission"
         raise
-    except Exception:
+    except IBKError as error:
+        raise QueryUnconfirmed("조회 제출 이후 정상 결과를 확인하지 못했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.", alert=error.alert, stage="submission") from None
+    except Exception as error:
+        from selenium.common.exceptions import UnexpectedAlertPresentException
+        if isinstance(error, UnexpectedAlertPresentException):
+            notice = _alert_error(_unexpected_alert_text(driver, error), stage="submission")
+            if isinstance(notice, AuthenticationError):
+                raise notice from None
+            raise QueryUnconfirmed("조회 제출 이후 은행 안내창을 확인했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.", alert=notice.alert, stage="submission") from None
         # An unfamiliar response may be an authentication failure. Do not send
         # the same credentials again on tomorrow's timer until it is checked.
         raise QueryUnconfirmed("조회 제출 이후 정상 결과를 확인하지 못했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.") from None

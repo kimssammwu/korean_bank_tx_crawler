@@ -264,7 +264,7 @@ class ClientPauseTests(unittest.TestCase):
             report = {"status": "form_visible", "scope": "entry_page_only"}
             with patch.object(crawler, "doctor", return_value=report) as doctor:
                 self.assertIs(client.diagnose(observe_seconds=3), report)
-                doctor.assert_called_once_with(client.options, observe_seconds=3)
+                doctor.assert_called_once_with(client.options, observe_seconds=3, include_alert_text=False)
             self.assertTrue(client.auth_paused)
             collect.assert_called_once()
 

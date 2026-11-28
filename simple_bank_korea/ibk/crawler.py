@@ -96,10 +96,14 @@ class IBKClient:
         with self._operation():
             self._auth_paused = False
 
-    def diagnose(self, *, observe_seconds: float = 15) -> dict[str, Any]:
-        """Inspect the entry page without accepting or submitting credentials."""
+    def diagnose(self, *, observe_seconds: float = 15, include_alert_text: bool = False) -> dict[str, Any]:
+        """Inspect the entry page without accepting or submitting credentials.
+
+        Raw bank notice text is omitted unless include_alert_text=True. Opted-in
+        text is not redacted: inspect it locally before sharing diagnostics.
+        """
         with self._operation():
-            return doctor(self.options, observe_seconds=observe_seconds)
+            return doctor(self.options, observe_seconds=observe_seconds, include_alert_text=include_alert_text)
 
     def get_snapshot(self, bank_num: str, birthday: str, password: str,
                      days: int | None = None, *, start_date: date | None = None,
@@ -160,7 +164,13 @@ def get_transactions(bank_num: str, birthday: str, password: str, days: int | No
 
 def diagnose(*, headless: bool = False, profile_dir: str | Path | None = None,
              timeout: float = 45, chrome_binary: str | None = None,
-             driver_path: str | None = None, observe_seconds: float = 15) -> dict[str, Any]:
-    """Check entry-page readiness only; a visible form is not a successful login."""
+             driver_path: str | None = None, observe_seconds: float = 15,
+             include_alert_text: bool = False) -> dict[str, Any]:
+    """Check entry-page readiness only; a visible form is not a successful login.
+
+    include_alert_text=True reveals bounded, unredacted bank notice text. This
+    function never accepts account credentials or submits an account query.
+    """
     return IBKClient(headless=headless, profile_dir=profile_dir, timeout=timeout,
-                     chrome_binary=chrome_binary, driver_path=driver_path).diagnose(observe_seconds=observe_seconds)
+                     chrome_binary=chrome_binary, driver_path=driver_path).diagnose(
+                         observe_seconds=observe_seconds, include_alert_text=include_alert_text)

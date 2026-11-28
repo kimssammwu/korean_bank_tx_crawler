@@ -20,11 +20,26 @@ IBK의 실제 계좌 인증·수집과 headless 실행은 아직 검증하지 �
 ## 설치
 
 ```bash
-pip install "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
+python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-Python 3.10 이상이 필요합니다. 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
+현재 개발 버전은 `0.5.0a2`이며 Python 3.10 이상이 필요합니다.
+이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
+
+uv 프로젝트에서 이 Git 소스를 의존성으로 등록하거나 갱신하려면:
+
+```bash
+uv add --upgrade-package korean-bank-tx-crawler "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
+```
+
+이 Git 소스가 이미 프로젝트 의존성에 등록되어 있다면:
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+```
+
+`uv pip install`로만 설치한 경우에는 먼저 `uv add`로 의존성에 등록하세요.
 
 ## 필요한 것
 
@@ -111,17 +126,31 @@ print(snapshot.observed_at)      # 시간대 정보 포함
 인증 없이 진입 화면만 점검하려면:
 
 ```python
+import json
 from simple_bank_korea.ibk import diagnose
-print(diagnose())
+
+result = diagnose(headless=True)
+print(json.dumps(result, ensure_ascii=False, indent=2))
 ```
+
+진단 결과에는 `status`, `stage`, `scope="entry_page_only"`, `credentials_submitted=False`가
+포함됩니다. 안내창이 있으면 `alert.kind`와 문구 비교용 `alert.id`도 제공합니다.
+기본값은 안내문 원문을 숨기며, 원인이 불분명하면 `diagnose(headless=True,
+include_alert_text=True)`로 인증정보 없이 문구를 확인할 수 있습니다.
+
+`include_alert_text=True`는 **개인정보 마스킹이 아닙니다**. 일부 제어문자를 제거하고
+2,000자로 제한할 뿐이므로 출력 내용을 공유하기 전에 직접 확인하세요.
+오류가 발생했던 `headless` 값으로 먼저 진단하며, `BankUnavailable`만으로
+headless가 원인이라고 단정할 수 없습니다.
 
 `form_visible`은 입력 폼 확인을 의미하며 인증·수집 성공을 뜻하지 않습니다.
 필수 보안프로그램, 읽기 전용 보안 입력기, 미지원 결과 구조는 추가 환경 확인이 필요합니다.
-현재 코드가 모든 환경에서 동작한다고 가정하지 마세요.
+진단은 같은 `IBKClient`의 인증 오류 중지 상태를 해제하지 않습니다.
 
 상세 API·예외·검증 범위는 [기업은행 안내](docs/ibk.md)에 있습니다.
 실행 예제는 [examples/ibk_query.py](examples/ibk_query.py)이며,
-`--query`를 지정할 때만 인증정보를 입력받아 조회합니다.
+`--query`를 지정할 때만 인증정보를 입력받아 조회합니다. `--include-alert-text`는
+인증 없는 진단 전용이며 `--query`와 함께 지정하면 브라우저 시작·인증정보 입력 전에 오류로 종료합니다.
 
 ## 반환값
 
@@ -188,6 +217,14 @@ python -m unittest discover -s tests_offline -v
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a2` — 은행 안내창 진단 개선
+
+- 인증 없는 `diagnose()`에 단계, 안내문 분류·식별값과 `credentials_submitted=False` 추가
+- 안내문 원문은 기본 숨김, `include_alert_text=True`로 진단에서만 확인 가능
+- 지원 환경·점검·미분류 안내를 `BankNotice`로 구분하며 기존 `BankUnavailable` 처리와 호환
+- 실행 예제에 `--include-alert-text` 추가, 실계좌 `--query`와 동시 사용 금지
+- 실제 은행 조회 성공이나 headless 오류 원인이 확인됐다는 의미는 아님
 
 ### `0.5.0a1` — IBK 실험적 지원
 
