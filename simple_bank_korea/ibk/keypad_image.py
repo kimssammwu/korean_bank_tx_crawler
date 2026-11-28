@@ -82,6 +82,15 @@ _GLYPH_ROWS = {
           ".......##", ".#....##.", ".######.."),
 }
 
+# A second observed rendering of 1 has a thinner, antialiased stem. These
+# pixels come from the existing LANCZOS normalization of a 371 x 288 PNG;
+# bilinear/nearest 249 x 193 copies can lose one more dark pixel and narrowly
+# miss the original reference. Keep both shapes without widening thresholds.
+_THIN_ONE_ROWS = (
+    "..###..", ".####..", "...##..", "....#..", "....#..", "....#..",
+    "....#..", "....#..", "....#..", "....#..", "....#..", "...##..", "#######",
+)
+
 # The two unused cells carry this small blue mark. A white/unknown cell must
 # not be silently accepted as a blank: its visible mark must also match.
 _BLANK_ROWS = (
@@ -98,7 +107,8 @@ def _points(rows: tuple[str, ...]) -> frozenset[tuple[int, int]]:
     return frozenset((x, y) for y, row in enumerate(rows) for x, mark in enumerate(row) if mark == "#")
 
 
-_GLYPHS = {digit: _points(rows) for digit, rows in _GLYPH_ROWS.items()}
+_GLYPHS = {digit: (_points(rows),) for digit, rows in _GLYPH_ROWS.items()}
+_GLYPHS["1"] += (_points(_THIN_ONE_ROWS),)
 _BLANK = _points(_BLANK_ROWS)
 
 
@@ -221,7 +231,10 @@ def _recognize_cell(image: Image.Image, center: tuple[int, int]) -> str | None:
             or not 9 <= box[0] <= 14 or not 5 <= box[1] <= 9):
         raise KeypadRecognitionError("cell_shape_unrecognized")
     shape = _at_origin(dark, box)
-    scores = sorted((_distance(reference, shape), digit) for digit, reference in _GLYPHS.items())
+    # Alternate renderings of the same digit are one candidate; the confidence
+    # margin below compares different digits, never two shapes of the same 1.
+    scores = sorted((min(_distance(reference, shape) for reference in references), digit)
+                    for digit, references in _GLYPHS.items())
     # Both absolute resemblance and separation from the next possibility are
     # required. Having a nearest neighbour alone never authorizes a key click.
     if scores[0][0] > 0.27:
