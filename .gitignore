@@ -223,3 +223,11 @@ $RECYCLE.BIN/
 
 tmp/
 run_usage.py
+
+# Local IBK sessions and collected financial data
+chrome-profile/
+ibk-profile/
+credentials.json
+*.sqlite3*
+*.html.private
+.pytest_cache/
