@@ -47,11 +47,14 @@ class BrowserOptions:
     binary: str | None = None
     driver_path: str | None = None
     max_pages: int = 100
+    virtual_keypad: bool = False
 
 
 def validate_options(options: BrowserOptions) -> None:
     if type(options.headless) is not bool:
         raise ConfigurationError("headless는 bool이어야 합니다.")
+    if type(options.virtual_keypad) is not bool:
+        raise ConfigurationError("virtual_keypad는 bool이어야 합니다.")
     if (type(options.timeout) not in (int, float) or not math.isfinite(options.timeout)
             or not 1 <= options.timeout <= 180):
         raise ConfigurationError("제한시간은 1~180초 사이의 유한한 숫자여야 합니다.")
@@ -193,13 +196,21 @@ def _require_editable(field, stage: str) -> None:
         )
 
 
-def _fill_field(driver, label: str, value: str) -> None:
+def _fill_field(driver, label: str, value: str, *, virtual_keypad: bool = False, timeout: float = 45) -> None:
     prefix = "input." + label
+    use_keypad = virtual_keypad and label in {"password", "birthday"}
     with _browser_step(driver, prefix + ".locate"):
         _ensure_bank_page(driver)
         field = _find_field(driver, FIELD_NAMES[label])
     with _browser_step(driver, prefix + ".inspect", field=field):
-        _require_editable(field, prefix + ".inspect")
+        if use_keypad and field.is_displayed() and not field.is_enabled():
+            # A security keypad may already be open. The adapter verifies the
+            # associated visible panel and an empty field before any key click.
+            from .keypad import fill_keypad
+            fill_keypad(driver, FIELD_NAMES[label], value, timeout=timeout)
+            return
+        if not (use_keypad and field.is_displayed() and field.is_enabled()):
+            _require_editable(field, prefix + ".inspect")
     with _browser_step(driver, prefix + ".focus", field=field):
         field.click()
     # A focus handler can replace the element or activate a security keypad.
@@ -208,6 +219,10 @@ def _fill_field(driver, label: str, value: str) -> None:
         _ensure_bank_page(driver)
         field = _find_field(driver, FIELD_NAMES[label])
     with _browser_step(driver, prefix + ".inspect_after_focus", field=field):
+        if use_keypad and (not field.is_enabled() or field.get_attribute("readonly") is not None):
+            from .keypad import fill_keypad
+            fill_keypad(driver, FIELD_NAMES[label], value, timeout=timeout)
+            return
         _require_editable(field, prefix + ".inspect_after_focus")
     with _browser_step(driver, prefix + ".clear", field=field):
         field.clear()
@@ -517,11 +532,13 @@ class _CollectionProgress:
     submission_attempted: bool = False
 
 
-def collect(driver, credentials: Credentials, start: date, end: date, *, timeout: float = 45, max_pages: int = 100) -> Snapshot:
+def collect(driver, credentials: Credentials, start: date, end: date, *, timeout: float = 45,
+            max_pages: int = 100, virtual_keypad: bool = False) -> Snapshot:
     progress = _CollectionProgress()
     try:
         with _browser_step(driver, "collection"):
-            return _collect(driver, credentials, start, end, timeout=timeout, max_pages=max_pages, progress=progress)
+            return _collect(driver, credentials, start, end, timeout=timeout, max_pages=max_pages,
+                            virtual_keypad=virtual_keypad, progress=progress)
     except IBKError as error:
         # A click attempt does not establish whether the bank received it.
         # This describes only the library's query-button operation.
@@ -530,8 +547,8 @@ def collect(driver, credentials: Credentials, start: date, end: date, *, timeout
 
 
 def _collect(driver, credentials: Credentials, start: date, end: date, *,
-             timeout: float, max_pages: int, progress: _CollectionProgress) -> Snapshot:
-    validate_options(BrowserOptions(timeout=timeout, max_pages=max_pages))
+             timeout: float, max_pages: int, virtual_keypad: bool, progress: _CollectionProgress) -> Snapshot:
+    validate_options(BrowserOptions(timeout=timeout, max_pages=max_pages, virtual_keypad=virtual_keypad))
     credentials.validate()
     if type(start) is not date or type(end) is not date or end < start:
         raise ConfigurationError("조회 종료일이 시작일보다 이릅니다.")
@@ -543,7 +560,8 @@ def _collect(driver, credentials: Credentials, start: date, end: date, *,
         raise SecurityProgramRequired("IBK 공식 보안프로그램 실행 환경을 먼저 확인하세요.", alert=probe.get("alert"), stage="probe")
     if probe["status"] != "form_visible":
         raise ParseError("조회 화면의 입력 구조를 확인하지 못했습니다.")
-    if probe["readonly_fields"]:
+    allowed_readonly = {"password", "birthday"} if virtual_keypad else set()
+    if set(probe["readonly_fields"]) - allowed_readonly:
         raise ConfigurationError("보안 입력기의 직접 키보드 입력 가능 여부가 확인되지 않았습니다.")
     _require_loopback_permission(probe)
     with _browser_step(driver, "period.start"):
@@ -554,11 +572,15 @@ def _collect(driver, credentials: Credentials, start: date, end: date, *,
         _choose_all_transactions(driver)
     for label, value in (("account", credentials.account), ("password", credentials.password),
                          ("birthday", credentials.birthday)):
-        _fill_field(driver, label, value)
+        _fill_field(driver, label, value, virtual_keypad=virtual_keypad, timeout=timeout)
     with _browser_step(driver, "submission.locate"):
         buttons = [e for e in driver.find_elements("link text", "조회") if e.is_displayed() and e.is_enabled()]
         if len(buttons) != 1:
             raise ParseError("조회 제출 버튼을 정확히 식별하지 못했습니다.")
+    if virtual_keypad:
+        with _browser_step(driver, "submission.verify_inputs"):
+            from .keypad import verify_completed_inputs
+            verify_completed_inputs(driver)
     try:
         progress.submission_attempted = True
         with _browser_step(driver, "submission"):
@@ -605,4 +627,5 @@ def _collect(driver, credentials: Credentials, start: date, end: date, *,
 
 def collect_snapshot(options: BrowserOptions, credentials: Credentials, start: date, end: date) -> Snapshot:
     with open_browser(options) as driver:
-        return collect(driver, credentials, start, end, timeout=options.timeout, max_pages=options.max_pages)
+        return collect(driver, credentials, start, end, timeout=options.timeout, max_pages=options.max_pages,
+                       virtual_keypad=options.virtual_keypad)

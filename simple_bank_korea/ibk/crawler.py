@@ -69,14 +69,14 @@ class IBKClient:
 
     def __init__(self, *, headless: bool = False, profile_dir: str | Path | None = None,
                  timeout: float = 45, chrome_binary: str | None = None,
-                 driver_path: str | None = None, max_pages: int = 100):
+                 driver_path: str | None = None, max_pages: int = 100, virtual_keypad: bool = False):
         if profile_dir is not None and not isinstance(profile_dir, (str, Path)):
             raise ConfigurationError("profile_dir는 경로 문자열 또는 pathlib.Path여야 합니다.")
         if isinstance(profile_dir, str) and (not profile_dir.strip() or "\x00" in profile_dir):
             raise ConfigurationError("profile_dir는 비어 있지 않은 전용 프로필 경로여야 합니다.")
         self.options = BrowserOptions(profile_dir=Path(profile_dir) if profile_dir is not None else None,
                                       headless=headless, timeout=timeout, binary=chrome_binary,
-                                      driver_path=driver_path, max_pages=max_pages)
+                                      driver_path=driver_path, max_pages=max_pages, virtual_keypad=virtual_keypad)
         validate_options(self.options)
         self._auth_paused = False
         self._lock = Lock()
@@ -154,14 +154,15 @@ def get_snapshot(bank_num: str, birthday: str, password: str, days: int | None =
                  start_date: date | None = None, end_date: date | None = None, alias: str = "ibk",
                  headless: bool = False, profile_dir: str | Path | None = None, timeout: float = 45,
                  chrome_binary: str | None = None, driver_path: str | None = None,
-                 max_pages: int = 100) -> Snapshot:
+                 max_pages: int = 100, virtual_keypad: bool = False) -> Snapshot:
     """Collect a verified snapshot without saving credentials or transactions.
 
     This convenience function creates a fresh client. Repeated applications
     should retain an IBKClient to benefit from its authentication pause state.
     """
     return IBKClient(headless=headless, profile_dir=profile_dir, timeout=timeout,
-                     chrome_binary=chrome_binary, driver_path=driver_path, max_pages=max_pages).get_snapshot(
+                     chrome_binary=chrome_binary, driver_path=driver_path, max_pages=max_pages,
+                     virtual_keypad=virtual_keypad).get_snapshot(
                          bank_num, birthday, password, days, start_date=start_date,
                          end_date=end_date, alias=alias)
 

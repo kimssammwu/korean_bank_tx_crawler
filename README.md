@@ -8,7 +8,7 @@
 이 저장소는 [promet99/korean_bank_tx_crawler](https://github.com/promet99/korean_bank_tx_crawler)를
 포크하여 **기업은행 개인계좌 조회를 실험적으로 추가한 버전**입니다.
 IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 검증하지 않았습니다.
-현재 조회 입력 화면 확인과 합성 데이터 기반 오프라인 검증을 완료했습니다.
+조회 입력 화면과 공개 가상 키패드의 표시·단일 클릭 동작을 확인했고, 라이브러리 코드는 오프라인 테스트로 검증했습니다.
 
 ## 지원 은행
 
@@ -23,7 +23,7 @@ IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 �
 python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-현재 개발 버전은 `0.5.0a5`이며 Python 3.10 이상이 필요합니다.
+현재 개발 버전은 `0.5.0a6`이며 Python 3.10 이상이 필요합니다.
 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
@@ -135,8 +135,9 @@ transactions = get_transactions(
     birthday=os.environ["IBK_BIRTHDAY"],
     password=os.environ["IBK_PASSWORD"],
     days=7,
-    headless=True,
+    headless=False,
     profile_dir=profile_dir,
+    virtual_keypad=True,
 )
 ```
 
@@ -144,6 +145,12 @@ transactions = get_transactions(
 수집기는 인증정보 입력 전에 `loopback-network` 권한을 다시 확인합니다.
 `prompt`, `denied`, `unsupported`, `unknown`이면 `BrowserPermissionRequired`로 중단합니다.
 권한을 조회할 수 있는 최신 Chrome/Chromium이 필요하며, 권한 자동 부여나 보안 기능 해제는 하지 않습니다.
+
+`virtual_keypad=True`는 `0.5.0a6`의 **실험적 가상 키패드 입력**을 선택합니다.
+비밀번호·생년월일 입력란을 클릭한 뒤 보안 숫자판이 열리면, 표시된 이미지의 숫자를 인식해
+정상 마우스 클릭으로 입력합니다. 직접 키보드 입력이 가능한 필드는 기존 방식을 사용합니다.
+기본값은 `False`이며 계좌번호 입력 방식은 바뀌지 않습니다.
+처음에는 위 예제처럼 화면을 표시해 진행 위치를 확인하세요. headless 수집 성공은 아직 미검증입니다.
 
 기존 라이브러리와 같은 `list[dict]`를 최신 거래순으로 반환합니다.
 IBK의 `date`는 호환성을 위해 시간대 표시가 없는 한국시간이며,
@@ -158,7 +165,7 @@ from pathlib import Path
 from simple_bank_korea.ibk import IBKClient
 
 profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
-client = IBKClient(headless=True, profile_dir=profile_dir)
+client = IBKClient(headless=False, profile_dir=profile_dir, virtual_keypad=True)
 snapshot = client.get_snapshot(
     bank_num=os.environ["IBK_ACCOUNT"],
     birthday=os.environ["IBK_BIRTHDAY"],
@@ -229,6 +236,18 @@ IBK 공개 키보드 스크립트에는 포커스 시 입력란을 비활성·�
 앞선 `readonly_fields=[]`만으로 이후 입력 가능 여부를 확정할 수 없습니다.
 오류의 원인과 확인 방법은 [입력 단계 오류 진단](docs/ibk.md#입력-단계-오류-진단)에 설명합니다.
 
+사용자 환경에서 `input.password.inspect_after_focus`, `enabled=False`, `readonly=True`가
+확인됐습니다. 이 경우에는 기존 `main.py`의 `get_transactions()` 호출에
+`virtual_keypad=True`를 추가하고, 준비한 `profile_dir`와 `headless=False`를 유지해 실행할 수 있습니다.
+
+가상 키패드는 확인된 249×193 CSS px 숫자판 형태를 대상으로 합니다.
+숫자 0~9를 각각 구분하지 못하거나, 입력 후 표시 길이가 예상과 다르거나, 입력 중 키패드의
+배치·위치·이미지 참조 변경을 감지하면 조회 버튼을 누르기 전에 중단합니다. 제출 직전에도
+두 입력란의 표시·활성 상태, 키패드 닫힘, 비밀번호 4자리·생년월일 6자리의 표시 길이를
+재확인합니다. 이 검증에 실패하면 `submission.verify_inputs` 단계로 중단합니다.
+키패드 영역만 메모리에서 분석하며 이미지·숫자 배치·입력값을 진단에 넣거나 파일로 저장하지 않습니다. 자세한 범위는
+[가상 키패드 입력](docs/ibk.md#가상-키패드-입력)에 설명합니다.
+
 상세 API·예외·검증 범위는 [기업은행 안내](docs/ibk.md)에 있습니다.
 실행 예제는 [examples/ibk_query.py](examples/ibk_query.py)이며,
 `--query`를 지정할 때만 인증정보를 입력받아 조회합니다. `--include-alert-text`는
@@ -284,8 +303,8 @@ python -m pip install -e .
 python -m unittest discover -s tests_offline -v
 ```
 
-이 경로의 테스트는 합성 HTML과 모의 드라이버만 사용합니다. 실제 은행 요청과 인증정보가
-필요하지 않습니다. GitHub Actions도 이 경로만 실행합니다.
+이 경로의 테스트는 합성 HTML, 모의 드라이버와 계좌정보가 없는 키패드 이미지 자료를 사용합니다.
+실제 은행 요청과 인증정보가 필요하지 않습니다. GitHub Actions도 이 경로만 실행합니다.
 
 루트의 기존 `test_hana_submit.py`, `test_woori_submit.py`, `test_woori_debug.py`, `tests.py`는
 실은행에 접속하는 수동 점검 스크립트입니다. 오프라인 테스트에 포함하지 마세요.
@@ -299,6 +318,15 @@ python -m unittest discover -s tests_offline -v
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a6` — IBK 가상 키패드 입력 실험 지원
+
+- `virtual_keypad=True`로 비밀번호·생년월일의 가상 숫자판 입력 선택; 기본값은 `False`
+- 표시된 숫자판 이미지에서 숫자를 인식하고 정상 포인터 클릭으로 입력
+- 각 클릭 후 표시 길이 증가와 입력 완료·키패드 닫힘 확인; 모호한 인식이나 부분 입력 오류에서 중단
+- 조회 제출 직전에 두 입력란의 완료 상태가 유지되는지 재확인하고, 실패 시 `submission.verify_inputs` 단계로 중단
+- 공개 조회 화면에서 두 필드의 숫자판 표시, 단일 클릭의 마스킹 표시, 키패드 바깥 클릭으로 닫기를 확인
+- 라이브러리의 실제 Selenium 입력·전체 인증정보 입력·실계좌 수집·headless 성공은 검증 대기 중
 
 ### `0.5.0a5` — 입력 단계 오류 진단
 

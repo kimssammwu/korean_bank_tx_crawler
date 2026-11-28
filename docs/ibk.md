@@ -1,6 +1,6 @@
 # 기업은행 개인계좌 API
 
-상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a5`이며,
+상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a6`이며,
 검토일은 2026-11-28입니다.
 
 이 모듈은 기존 `get_transactions()` 호출 방식으로 IBK 개인 원화계좌를 조회하기 위한
@@ -34,6 +34,7 @@ uv run python -c "from importlib.metadata import version; print(version('korean-
 
 진단 안내문 옵션은 `0.5.0a2`, 브라우저 권한 진단과 프로필 준비는 `0.5.0a4`부터 제공됩니다.
 입력 단계별 오류 정보와 클릭 후 입력란 상태 확인은 `0.5.0a5`부터 제공됩니다.
+화면 이미지 기반 가상 키패드 입력은 `0.5.0a6`에서 `virtual_keypad=True`로 선택합니다.
 기존 PyPI 배포본과 이 포크를 구분하세요.
 
 Python 3.10 이상, Chrome/Chromium 및 맞는 ChromeDriver가 필요합니다.
@@ -126,8 +127,9 @@ rows = get_transactions(
     birthday=os.environ["IBK_BIRTHDAY"],
     password=os.environ["IBK_PASSWORD"],
     days=7,
-    headless=True,
+    headless=False,
     profile_dir=profile_dir,
+    virtual_keypad=True,
 )
 ```
 
@@ -137,6 +139,10 @@ rows = get_transactions(
 **준비·진단과 동일한 `profile_dir`를 실제 조회에도 전달해야 합니다.**
 권한 확인 결과가 `granted`가 아니면 계좌정보 입력 전에 `BrowserPermissionRequired`로 중단합니다.
 권한을 읽을 수 없는 브라우저를 위해 자동 허용하거나 보안 기능을 해제하는 대체 경로는 없습니다.
+
+이 예제는 실험적 가상 키패드 입력을 선택하고 GUI를 표시합니다. `virtual_keypad`의 기본값은
+`False`입니다. 처음에는 화면에서 진행 위치를 확인하고, headless 실행은 별도로 검증하세요.
+옵션의 동작과 지원 범위는 [가상 키패드 입력](#가상-키패드-입력)을 참고하세요.
 
 각 행의 필드:
 
@@ -162,7 +168,8 @@ from pathlib import Path
 from simple_bank_korea.ibk import IBKClient
 
 profile_dir = Path("~/.local/share/ibk-query/chrome").expanduser()
-client = IBKClient(headless=True, profile_dir=profile_dir, timeout=45, max_pages=100)
+client = IBKClient(headless=False, profile_dir=profile_dir, virtual_keypad=True,
+                   timeout=45, max_pages=100)
 snapshot = client.get_snapshot(
     bank_num=os.environ["IBK_ACCOUNT"],
     birthday=os.environ["IBK_BIRTHDAY"],
@@ -196,6 +203,7 @@ for transaction in snapshot.transactions:
 | 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
 | `headless` | `False` | 브라우저 화면 표시 여부. 프로필 준비는 GUI만 지원 |
+| `virtual_keypad` | `False` | IBK 비밀번호·생년월일에 표시되는 가상 숫자판의 이미지 인식·포인터 입력 선택. 실험적 지원 |
 | `profile_dir` | `None` | 호출마다 전용 임시 Chrome 프로필 생성·종료 후 정리 |
 | `timeout` | `45` | 페이지 로딩·결과 대기별 제한 초. 전체 호출의 총 제한시간이 아님 |
 | `chrome_binary` | `None` | 사용할 Chrome/Chromium 실행 파일 |
@@ -359,7 +367,7 @@ Agent 설치·실행이나 브라우저 권한 설정을 자동으로 바꾸지 
 끝났다는 보고가 있었습니다. `0.5.0a4`까지는 브라우저를 관리하는 컨텍스트의 예외 처리가
 입력 도중의 Selenium 오류까지 같은 문구로 바꿨기 때문에, 이 traceback만으로 어느 필드의
 어떤 동작이 실패했는지 알 수 없었습니다. 계좌번호 다음 입력 대상은 비밀번호이지만,
-사용자 화면에서 확인한 계좌번호와 일반 오류 문구만으로 비밀번호 입력기가 원인이라고 확정하지 않습니다.
+사용자 화면에서 확인한 계좌번호와 일반 오류 문구만으로는 비밀번호 입력기가 원인인지 알 수 없었습니다.
 
 `0.5.0a5`는 클릭 후 입력란을 다시 찾고 표시·활성·읽기 전용 상태를 확인합니다.
 입력 도중 Selenium 오류에는 `BrowserInteractionError`와 단계 정보를 제공하며,
@@ -433,7 +441,8 @@ IBK의 [빠른조회 페이지](https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10
 [TransKey 스크립트](https://mybank.ibk.co.kr/IBK/uib/sw/raon/Transkey/transkey.js?191107)의
 `onKeyboard()`에는 가상 키패드를 사용하는 경우 입력란을 비활성·읽기 전용으로 바꾸는 분기가 있습니다.
 따라서 진입 화면의 `readonly_fields=[]`와 클릭한 뒤의 입력 가능 여부는 다를 수 있습니다.
-이 코드의 존재는 원인 후보의 근거이며, 사용자 PC에서 해당 분기가 실행됐다는 증거는 아닙니다.
+이후 사용자 진단에서 비밀번호 포커스 후 `enabled=False`, `readonly=True`가 실제로 확인됐습니다.
+진단은 입력 불가 상태를 확인한 것이며, 은행 스크립트 내부의 모든 분기까지 추적하는 기능은 아닙니다.
 
 `InvalidElementStateException`은 현재 입력란이 `clear()`·`send_keys()`가 요구하는
 편집 가능 상태가 아닐 때 발생할 수 있고, `ElementClickInterceptedException`은 다른 요소가
@@ -443,12 +452,81 @@ IBK의 [빠른조회 페이지](https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10
 
 같은 TransKey 스크립트에는 Linux 사용자 에이전트에서 가상 키패드 사용을 설정하는 코드도 있습니다.
 따라서 Linux에서 이 상태가 확인되면 단순히 대기 시간을 늘리거나 `headless` 설정을 바꾸는 것만으로
-일반 키보드 입력이 가능해진다고 볼 수 없습니다. 현재 라이브러리는 가상 키패드 입력을 구현하지 않았습니다.
+일반 키보드 입력이 가능해진다고 볼 수 없습니다. `0.5.0a5`까지는 가상 키패드 입력을 구현하지 않았고,
+`0.5.0a6`부터 아래 옵션으로 실험적 지원을 선택할 수 있습니다.
 
-[IBK 공식 설치 화면](https://mybank.ibk.co.kr/uib/jsp/common/install_vp.jsp)은 물리 키보드 입력용으로
-**Touch En Nx Key with E2E**를 안내하지만, 이 안내만으로 Linux 지원이나 사용자 PC에서의 해결을
-보장하지 않습니다. IPinside의 루프백 권한 허용과 키보드 입력기 작동은 별도로 확인해야 합니다.
-일반 키보드 입력이 가능해져도 Selenium 입력·실계좌 조회 성공은 별도 확인이 필요합니다.
+### 가상 키패드 입력
+
+`virtual_keypad=True`는 IBK의 **비밀번호와 생년월일**에 대한 화면 이미지 기반 입력 옵션입니다.
+기본값은 `False`이므로 기존 호출은 직접 입력이 불가능한 상태에서 중단합니다.
+계좌번호는 기존 일반 입력 방식을 사용합니다. 이 옵션을 켜도 직접 키보드 입력이 가능한
+보호 입력란은 기존 경로로 처리합니다.
+
+업데이트 후 기존 `main.py`의 `get_transactions()` 호출에 `virtual_keypad=True`를 추가합니다.
+준비한 전용 프로필 경로를 유지하고, 처음에는 `headless=False`로 확인하세요.
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+uv run python -c "from importlib.metadata import version; print(version('korean-bank-tx-crawler'))"
+```
+
+표시 버전은 `0.5.0a6` 이상이어야 합니다. `IBKClient`를 쓰는 경우에는 조회 메서드가 아닌
+클라이언트를 만들 때 옵션을 지정합니다.
+
+```python
+from pathlib import Path
+from simple_bank_korea.ibk import IBKClient
+
+client = IBKClient(
+    headless=False,
+    profile_dir=Path.home() / ".local/share/ibk-query/chrome",
+    virtual_keypad=True,
+)
+```
+
+편의 함수 `simple_bank_korea.ibk.get_snapshot()`과 `get_transactions()`, 공통
+`get_transactions(bank_name="ibk", ...)`에도 같은 옵션을 전달할 수 있습니다.
+인증 없는 `diagnose()`와 프로필 준비 명령은 숫자판 입력을 수행하지 않습니다.
+
+#### 지원 동작과 중단 조건
+
+확인된 숫자판은 249×193 CSS px 영역에 숫자 10개와 빈칸 역할의 로고 두 개를 표시하는
+형태입니다. 라이브러리는 해당 필드에 연결된 보이는 키패드 영역을 캡처하고, 로컬 Pillow로
+이미지를 분석합니다. 숫자 위치를 고정하거나 이전 필드의 배치를 재사용하지 않습니다.
+
+1. 해당 입력란의 숫자판이 실제로 표시됐는지 확인합니다.
+2. 알려진 화면 형태와 숫자 0~9가 각각 하나씩 있는지 확인합니다.
+3. 화면에서 찾은 숫자의 위치에 표준 포인터 클릭을 보냅니다.
+4. 클릭마다 입력란의 표시 길이가 정확히 하나 증가했는지 확인합니다.
+5. 입력 완료 후 키패드 닫힘과 최종 표시 길이를 확인합니다.
+6. 조회 제출 직전에 두 입력란의 표시·활성 상태, 키패드 닫힘, 비밀번호 4자리·생년월일 6자리의 표시 길이를 재확인합니다.
+
+비밀번호 네 자리에서는 은행 키패드가 자동으로 닫힐 수 있습니다. 개인 생년월일 여섯 자리에서는
+화면의 제목을 정상 클릭해 키패드를 닫습니다. 정상 완료 후에도 은행 입력란의 `readonly=True`는
+남을 수 있으므로, 이 값 하나만으로 완료를 실패로 판단하지 않습니다.
+
+이미지를 읽지 못하거나, 숫자가 누락·중복되거나, 지원하지 않는 화면 형태이거나,
+입력 중 키패드의 배치·위치·이미지 참조 변경을 감지하거나, 클릭 후 표시 길이가 맞지 않으면 중단합니다.
+클릭 실패 뒤 같은 숫자를 다시 누르거나 입력을 지우고 처음부터 반복하지 않습니다.
+다른 필드를 입력하는 동안 앞서 완료한 입력란이 초기화됐는지도 제출 직전 검사에서 확인합니다.
+이 검사에서 완료 상태를 확인하지 못하면 조회 버튼을 누르지 않습니다.
+
+키패드 처리의 실패 단계는 `input.password.keypad.*`, `input.birthday.keypad.*`로 구분하며,
+`locate`, `recognize`, `click`, `verify`, `close` 단계 정보가 포함될 수 있습니다.
+제출 직전 입력 유지 검증의 실패 단계는 `submission.verify_inputs`이며,
+`submission_attempted=False`로 보고합니다.
+[기존 main.py 상세 오류 출력](#기존-mainpy에서-상세-오류-확인) 명령으로 확인할 수 있습니다.
+
+#### 입력 정보와 검증 범위
+
+키패드 영역의 이미지와 숫자 배치는 메모리에서만 사용합니다. 전체 페이지나 입력값을 캡처해
+저장하지 않으며 이미지·숫자 배치·클릭한 숫자를 오류 진단에 넣지 않습니다.
+표시 길이는 브라우저 안에서 계산하고, 암호화된 내부값이나 숨겨진 숫자 매핑을 읽어 입력하지 않습니다.
+키패드와 입력란의 `readonly`·`disabled` 속성을 해제하거나 은행 보안 함수를 직접 호출하지 않습니다.
+
+이 옵션은 실험적입니다. **공개 화면의 키패드 표시·단일 클릭·닫기 확인과 라이브러리의
+실계좌 조회 성공은 별개입니다.** 전체 비밀번호·생년월일 입력의 정확성, 실제 인증·결과 수집,
+Selenium 실행과 headless 호환성은 사용자 실행 환경에서 추가 확인이 필요합니다.
 
 ## 실패 처리
 
@@ -490,7 +568,7 @@ except IBKError:
 | `IncompleteResult` | 총건수·페이지·계좌·기간 확인 실패 또는 일부 결과 |
 | `ParseError` | 지원하지 않는 표, 부정확한 행, 날짜·금액 오류 |
 | `BankUnavailable` | 브라우저 시작, 통신 또는 은행 페이지 접근 문제 |
-| `BrowserInteractionError` | 브라우저 작업 실패 또는 일반 키보드 입력 불가 상태. `BankUnavailable`의 하위 타입이며 `code="browser_interaction_failed"` |
+| `BrowserInteractionError` | 브라우저 작업, 입력 상태 확인 또는 가상 키패드 인식·클릭 검증 실패. `BankUnavailable`의 하위 타입이며 `code="browser_interaction_failed"` |
 | `BankNotice` | 지원 환경·점검·기타 은행 안내창. `BankUnavailable`의 하위 타입 |
 | `RunAlreadyActive` | 동일 client의 겹치는 작업 |
 
@@ -527,7 +605,7 @@ except IBKError:
 - 전체 건수와 현재 페이지 건수를 구분할 수 없음.
 - 다음 페이지 이동을 확인할 수 없음. 연속 두 페이지 내용이 완전히 같은 경우도 포함.
 - 그룹 헤더 또는 해석할 수 없는 표.
-- 읽기 전용 보안 입력기나 캔버스 그림 형태의 결과.
+- 지원하지 않는 보안 입력기·가상 키패드 화면이나 캔버스 그림 형태의 결과.
 
 파서에는 합성 HTML의 canvas 내부 표 테스트가 있으나, 실제 브라우저에서 렌더링되지 않는
 canvas fallback 표는 추출 단계에서 제외될 수 있습니다. 실제 IBK canvas 결과 지원을
@@ -548,9 +626,18 @@ canvas fallback 표는 추출 단계에서 제외될 수 있습니다. 실제 IB
 `form_visible`, `readonly_fields=[]` 진단 결과를 확인했습니다. 이는 Agent 실통신이나
 실계좌 조회 성공의 증거가 아닙니다. 영구 프로필과 권한 상태 확인도 그 성공을 보장하지 않습니다.
 이후 사용자 환경에서 계좌번호 입력까지 진행한 뒤 일반 브라우저 오류가 발생한 보고를 받았습니다.
-공개 키보드 스크립트의 포커스 후 상태 변경과 예외 정보 손실을 확인해 진단을 보완했으며,
-사용자 PC에서의 정확한 실패 단계와 실제 조회 성공은 아직 확인하지 않았습니다.
-오프라인 테스트의 fixture는 전부 합성 데이터이며 실제 계좌자료를 저장소에 넣지 않았습니다.
+사용자의 후속 진단에서 `input.password.inspect_after_focus`, `enabled=False`, `readonly=True`,
+`submission_attempted=False`를 확인했습니다. 비밀번호 입력란을 클릭한 뒤 직접 키보드 입력이
+불가능해졌고, 라이브러리는 조회 버튼 클릭 전에 중단한 상태입니다.
+
+같은 날 인증정보를 넣지 않은 공개 조회 화면에서 비밀번호·생년월일 숫자판의 서로 다른 배치를
+확인했습니다. 한 숫자를 정상 포인터로 클릭했을 때 마스킹 기호 한 개가 표시됐고,
+화면의 제목을 클릭했을 때 키패드가 닫히고 입력란이 다시 활성화되는 것을 확인했습니다.
+이는 연결 브라우저의 UI 관측입니다. **이 라이브러리의 Selenium 실행, 전체 숫자열의 올바른 입력,
+은행의 인증 승인, headless 동작을 검증한 결과는 아닙니다.**
+
+거래내역·인증정보 테스트 자료는 합성 데이터이며, 키패드 인식에는 계좌정보가 없는 공개 화면
+자료를 사용합니다. 실제 계좌자료를 저장소에 넣지 않았습니다.
 
 ## 개발·검증
 
