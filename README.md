@@ -23,7 +23,7 @@ IBK의 실제 계좌 인증·수집과 headless 무인 수집 성공은 아직 �
 python -m pip install --upgrade "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
 
-현재 개발 버전은 `0.5.0a8`이며 Python 3.10 이상이 필요합니다.
+현재 개발 버전은 `0.5.0a9`이며 Python 3.10 이상이 필요합니다.
 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
 개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
@@ -275,6 +275,21 @@ JSON의 `status="keypad_recognized"`는 키패드 이미지에서 숫자 10개�
 `image_saved=true`일 때 생성된 원본 PNG로 실제 Selenium 캡처를 확인할 수 있습니다.
 자세한 API와 결과 범위는 [인증 없는 키패드 진단](docs/ibk.md#인증-없는-키패드-진단)에 있습니다.
 
+`숫자 키패드 전체가 화면 안에 표시되지 않았습니다.`는 이미지 판독 전 화면 배치 검사에서
+중단된 것입니다. `0.5.0a9`는 기존 자동 스크롤 후에도 키패드가 일부 잘려 있으면,
+실제로 보이는 키패드 위에서 부족한 거리만큼 휠을 움직이고 위치가 안정된 뒤 다시 확인합니다.
+끝내 전체가 보이지 않으면 캡처·숫자 입력 전에 중단합니다. 생년월일 키패드는 다음처럼 진단합니다.
+
+```bash
+uv run python -m simple_bank_korea.ibk diagnose-keypad \
+  --profile-dir ~/.local/share/ibk-query/chrome \
+  --field birthday \
+  --save-image ibk-birthday-keypad-a9.png
+```
+
+이 독립 진단은 비밀번호 입력 후 생년월일로 넘어가는 상태까지 재현하지 않습니다.
+화면 배치가 해결돼도 별도의 이미지 판독 오류가 남을 수 있으므로 JSON과 원본 PNG로 구분합니다.
+
 상세 API·예외·검증 범위는 [기업은행 안내](docs/ibk.md)에 있습니다.
 실행 예제는 [examples/ibk_query.py](examples/ibk_query.py)이며,
 `--query`를 지정할 때만 인증정보를 입력받아 조회합니다. `--include-alert-text`는
@@ -346,6 +361,14 @@ python -m unittest discover -s tests_offline -v
 
 ## 변경 이력 (Changelog)
 
+### `0.5.0a9` — 화면 밖으로 잘린 키패드 스크롤 보정
+
+- 기존 자동 스크롤로 전체가 보이지 않으면 키패드의 보이는 영역에서 실제 휠 이동으로 보정
+- 휠 입력 위치가 해당 키패드인지 확인하고, 제한된 보정과 위치 안정화 후에만 캡처
+- 화면 전체 표시·캡처 전후 위치·이미지 참조 검사 유지, 캡처 뒤 입력 상태가 바뀌면 다음 숫자 전 중단
+- 연결 브라우저의 1280×720 화면에서 생년월일 키패드 하단 잘림과 휠 이동 후 전체 표시 확인
+- 사용자 Selenium의 이미지 판독·실계좌 수집 성공은 추가 확인 필요
+
 ### `0.5.0a8` — 인증 없는 키패드 진단
 
 - `diagnose_keypad()`와 `diagnose-keypad` CLI 추가: 빈 화면에서 키패드만 검사하고 숫자 입력·조회는 수행하지 않음
@@ -357,7 +380,7 @@ python -m unittest discover -s tests_offline -v
 
 - 새 공개 캡처에서 발견한 로고 가장자리 색상 오인식을 수정하고 1~3배 비정수 이미지 배율 지원
 - 인식 실패에 고정 분류·이미지 크기·형식만 제공하는 `keypad_diagnostic` 추가
-- 스크롤바를 제외한 화면 경계까지 확인하고, 최초 인식 실패에서는 숫자 입력·조회 없이 중단
+- 스크롤바를 제외한 화면 경계까지 확인하고, 각 키패드의 최초 인식 실패에서는 해당 필드의 숫자 입력·조회 전에 중단
 - 연결 브라우저에서 더미 비밀번호 4자리·생년월일 6자리 입력과 조회 클릭 후 계좌번호 길이 검사 안내 확인
 - 별도 Selenium 검증은 실행환경의 소켓 권한 문제로 시작 전에 중단; 라이브러리 전체 조회·실계좌 수집·headless 성공은 미검증
 

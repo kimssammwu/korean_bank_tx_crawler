@@ -682,6 +682,31 @@ class KeypadStateMachineTests(unittest.TestCase):
         simulation.close.assert_not_called()
         self.assert_no_direct_input_or_submission(simulation)
 
+    def test_input_change_during_capture_stops_before_another_digit(self):
+        for change in ("reset", "enabled", "readonly", "hidden"):
+            simulation = KeypadSimulation("rnno", auto_close_at=7)
+
+            def capture(*_):
+                if simulation.count == 1:
+                    if change == "reset":
+                        simulation.count = 0
+                    elif change == "enabled":
+                        simulation.field.is_enabled.return_value = True
+                    elif change == "readonly":
+                        simulation.field.get_attribute.side_effect = lambda name: None
+                    else:
+                        simulation.field.is_displayed.return_value = False
+                return simulation.frame
+
+            with self.subTest(change=change), simulation.running():
+                simulation.capture.side_effect = capture
+                with self.assertRaises(BrowserInteractionError) as caught:
+                    simulation.fill()
+                self.assertEqual(caught.exception.stage, "input.birthday.keypad.recognize")
+                simulation.click.assert_called_once()
+                simulation.close.assert_not_called()
+                self.assert_no_direct_input_or_submission(simulation)
+
     def test_incorrect_close_outcomes_stop_without_reentering(self):
         for outcome in ("still_visible", "still_disabled", "length_changed"):
             simulation = KeypadSimulation("rnno", auto_close_at=7)
@@ -860,15 +885,15 @@ class KeypadAdapterTests(unittest.TestCase):
         driver.execute.assert_not_called()
         driver.get_screenshot_as_png.assert_not_called()
 
-    def test_capture_requires_whole_keypad_in_view_after_one_scroll_attempt(self):
+    def test_capture_never_screenshots_when_viewport_recovery_fails(self):
         driver, _, panel = self.capture_driver()
-        geometry = [100, 200, 249, 193, 300, 900, True]
-        driver.execute_script.side_effect = [True, geometry, geometry]
-        with patch("selenium.webdriver.common.action_chains.ActionChains") as actions:
+        driver.execute_script.side_effect = None
+        driver.execute_script.return_value = True
+        with patch.object(keypad, "_ensure_panel_visible", side_effect=BrowserInteractionError(
+                "숫자 키패드 전체가 화면 안에 표시되지 않았습니다.")) as ensure_visible:
             with self.assertRaises(BrowserInteractionError):
                 keypad._capture(driver, "acnt_pwd")
-        actions.return_value.scroll_to_element.assert_called_once_with(panel)
-        actions.return_value.scroll_to_element.return_value.perform.assert_called_once()
+        ensure_visible.assert_called_once_with(driver, panel)
         self.assertEqual(panel.captures, 0)
         driver.get_screenshot_as_png.assert_not_called()
 
