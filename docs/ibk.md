@@ -1,6 +1,6 @@
 # 기업은행 개인계좌 API
 
-상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a10`이며,
+상태: **실험적 구현, 실계좌 수집 미검증**. 현재 개발 버전은 `0.5.0a11`이며,
 검토일은 2026-11-28입니다.
 
 이 모듈은 기존 `get_transactions()` 호출 방식으로 IBK 개인 원화계좌를 조회하기 위한
@@ -39,6 +39,7 @@ uv run python -c "from importlib.metadata import version; print(version('korean-
 `0.5.0a8`은 인증 없는 키패드 진단과 선택적 원본 PNG 저장, 일반 traceback의 실패 요약을 추가합니다.
 `0.5.0a9`는 화면 밖으로 일부 잘린 키패드의 휠 스크롤 보정과 캡처 뒤 입력 상태 검사를 추가합니다.
 `0.5.0a10`은 제공받은 이미지에서 확인한 얇은 숫자 `1` 모양을 기존 판정 기준으로 인식합니다.
+`0.5.0a11`은 실제 조회 실패에 사용된 패널 PNG의 명시적 저장과 거부 셀의 검사 정보를 추가합니다.
 기존 PyPI 배포본과 이 포크를 구분하세요.
 
 Python 3.10 이상, Chrome/Chromium 및 맞는 ChromeDriver가 필요합니다.
@@ -541,7 +542,8 @@ client = IBKClient(
 
 `unsupported_image_size`는 지원하지 않는 크기·비율, `cell_shape_unrecognized`는 셀 모양 불일치,
 `digit_ambiguous`는 숫자 후보 구분 실패, `image_changed_during_capture`는 캡처 중 이미지 변경입니다.
-이 정보에는 고정된 실패 분류와 크기·형식만 포함하며 이미지 URL·숫자 배치·입력값은 포함하지 않습니다.
+이 정보에는 고정된 실패 분류와 크기·형식을 포함하며 이미지 URL·숫자 배치·입력값은 포함하지 않습니다.
+`0.5.0a11`부터 셀 판독 실패에는 아래의 제한된 검사 정보도 추가합니다.
 
 `0.5.0a8`부터는 `uv run main.py`처럼 일반 실행을 해도 예외 문구 끝에 요약이 붙습니다.
 아래 역시 형식 예시이며 실제 사용자 결과가 아닙니다.
@@ -573,6 +575,80 @@ client = IBKClient(
 
 이 변경은 관측한 픽셀 변형의 거부를 수정한 것입니다. 실제 실패한 249×193 PNG는 아직
 확보하지 못했으며, 첨부 이미지 판독과 생년월일 입력·은행 조회 성공은 별도로 검증해야 합니다.
+
+#### 실제 조회 실패 이미지 저장
+
+후속 사용자 로그는 `input.password.keypad.recognize`, `submission_attempted=false`,
+`249x193 PNG`를 보고했습니다. 이는 그 실행에서 비밀번호 키패드의 첫 숫자 클릭 전에
+판독을 완료하지 못했다는 뜻입니다. 앞선 생년월일 단계 관측과 구분하며, 이 로그에는 설치
+버전이 없으므로 `0.5.0a10`이 실행됐는지는 확정하지 않습니다.
+
+독립 `diagnose-keypad`는 새 실행에서 새 숫자판을 관측합니다. 실제 조회에서 실패한 이미지와
+같은 바이트인지 확인하려면 `0.5.0a11`의 `BrowserInteractionError.save_keypad_image(path)`를
+사용합니다. 예외에 보존된 실패 패널만 저장하며 브라우저가 닫힌 뒤에도 사용할 수 있습니다.
+이미지를 다시 캡처하거나 숫자 입력·조회를 재시도하지 않습니다.
+
+기존 Git 의존성을 갱신한 뒤 프로젝트 디렉터리에서 실행합니다. 이 명령은 기존 `main.py`를
+한 번 실행하므로 정상적으로 진행되면 원래의 조회도 수행합니다.
+
+```bash
+uv sync --upgrade-package korean-bank-tx-crawler
+uv run python - <<'PY'
+import hashlib
+import json
+import runpy
+import time
+from importlib.metadata import version
+from pathlib import Path
+
+from simple_bank_korea.ibk import BrowserInteractionError, IBKError
+
+library_version = version("korean-bank-tx-crawler")
+print("library_version=" + library_version)
+
+try:
+    runpy.run_path("main.py", run_name="__main__")
+except IBKError as error:
+    report = {**error.diagnostic(), "library_version": library_version, "image_saved": False}
+    if isinstance(error, BrowserInteractionError):
+        target = Path(f"ibk-failed-keypad-{time.time_ns()}.png")
+        try:
+            report["image_saved"] = error.save_keypad_image(target)
+            if report["image_saved"]:
+                report["image_file"] = str(target)
+                report["image_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+        except IBKError as save_error:
+            report["image_save_error"] = str(save_error)
+        except OSError:
+            report["image_save_error"] = "저장한 PNG를 다시 읽지 못했습니다."
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    raise SystemExit(error.exit_code)
+PY
+```
+
+`library_version=0.5.0a11` 이상인지 확인하세요. `image_saved=true`이면 `image_file`에 표시된
+파일이 해당 실패 판독의 원본입니다. 크기 조정 없이 파일 자체와 출력 JSON을 함께 확인하면
+`image_sha256`으로 바이트가 같은지도 대조할 수 있습니다. 실제 계좌번호·비밀번호·생년월일은
+이 진단 결과에 포함하지 않습니다.
+
+저장할 현재 프레임이 없으면 메서드는 `False`를 반환합니다. 캡처 전에 실패하거나 마지막
+재캡처가 실패한 경우 이전 프레임으로 대체하지 않습니다. 유효한 단일 PNG인지 확인한 뒤
+새 파일에만 원본 바이트를 기록하고 POSIX 권한은 `0600`으로 설정합니다. 잘못된 경로나
+기존 파일·저장 실패는 `ConfigurationError`이며 위 예제는 원래 판독 오류와 종료 코드를 유지합니다.
+
+`keypad_diagnostic.cell`에는 다음 항목만 포함될 수 있습니다.
+
+| 항목 | 의미 |
+|---|---|
+| `index` | 검사 순서에 따른 셀 번호 0~11. 위에서 아래로, 같은 줄에서는 왼쪽부터 |
+| `check` | `empty`, `logo_foreign_dark`, `logo_geometry`, `logo_shape`, `digit_geometry`, `digit_shape`, `digit_ambiguous` 중 하나 |
+| `dark_pixels`, `blue_pixels` | 해당 30×30 셀 영역의 어두운 픽셀 수와 파란 픽셀 수 |
+| `bbox` | 셀 안에서 검사한 픽셀의 경계 `[left, top, right, bottom]`; 빈 셀은 `null` |
+| `distance`, `margin` | 모양 비교까지 수행한 경우의 최소 오차와 다른 숫자 후보와의 차이. 숫자 후보 자체는 제외 |
+
+여러 정규화 후보가 모두 실패하면 기존 실패 분류 우선순위를 유지하고, 그 분류 안에서
+가장 뒤 셀까지 확인한 후보 하나의 정보를 제공합니다. 숫자 기준 모양·허용 오차·배치 검증은
+`0.5.0a10`과 같습니다. 이 진단 추가만으로 사용자 오류가 해결됐다고 판단하지 않습니다.
 
 #### 인증 없는 키패드 진단
 
@@ -674,8 +750,11 @@ uv run python -m simple_bank_korea.ibk diagnose-keypad \
 
 #### 입력 정보와 검증 범위
 
-일반 조회는 키패드 영역의 이미지와 숫자 배치를 메모리에서만 사용합니다.
-인증 없는 `diagnose_keypad()`에서 이미지 저장을 명시한 경우에만 빈 입력 상태의 키패드 PNG를 저장합니다.
+일반 조회는 키패드 영역의 이미지와 숫자 배치를 메모리에서 사용하며 자동으로 파일을 만들지 않습니다.
+인증 없는 `diagnose_keypad()`에서 이미지 저장을 명시하면 빈 입력 상태의 키패드 PNG를 저장합니다.
+`0.5.0a11`부터 실제 조회의 판독 실패 예외에서 `save_keypad_image()`를 호출하면 해당 실패 패널의
+원본 PNG도 저장할 수 있습니다. 이 경로는 실제 조회 중이므로 앞선 입력란에는 값이 있을 수 있지만,
+이미지 범위는 해당 키패드 요소 영역으로 한정합니다. 전체 페이지나 입력값을 별도로 수집하지 않습니다.
 전체 페이지나 입력값을 캡처해 저장하지 않으며 이미지·숫자 배치·클릭한 숫자를 오류 진단에 넣지 않습니다.
 표시 길이는 브라우저 안에서 계산하고, 암호화된 내부값이나 숨겨진 숫자 매핑을 읽어 입력하지 않습니다.
 키패드와 입력란의 `readonly`·`disabled` 속성을 해제하거나 은행 보안 함수를 직접 호출하지 않습니다.

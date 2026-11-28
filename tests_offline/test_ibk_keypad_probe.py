@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 from PIL import Image
 from selenium.common.exceptions import WebDriverException
 
-from simple_bank_korea.ibk import keypad, keypad_probe
+from simple_bank_korea.ibk import keypad, keypad_probe, keypad_storage
 from simple_bank_korea.ibk.browser import BrowserOptions, FIELD_NAMES
 from simple_bank_korea.ibk.errors import BrowserInteractionError, ConfigurationError
 from simple_bank_korea.ibk.keypad_image import KeypadRecognitionError
@@ -300,7 +300,7 @@ class KeypadProbeTests(unittest.TestCase):
     def test_save_os_error_is_not_swallowed_and_never_discloses_original_error(self):
         with tempfile.TemporaryDirectory() as directory, Simulation().installed() as simulation:
             target = Path(directory) / "panel.png"
-            with patch.object(keypad_probe.os, "open", side_effect=PermissionError(PRIVATE_DETAIL)):
+            with patch.object(keypad_storage.os, "open", side_effect=PermissionError(PRIVATE_DETAIL)):
                 try:
                     keypad_probe.inspect_keypad(BrowserOptions(), image_path=target)
                 except ConfigurationError as error:

@@ -2,7 +2,8 @@
 
 Only the rendered keypad image and ordinary DOM geometry are observed. Input
 uses WebDriver pointer events; no bank functions, hidden key maps, or encrypted
-fields are accessed. Security attributes are never changed. Images stay in memory.
+fields are accessed. Security attributes are never changed. Images stay in memory
+unless the caller explicitly exports the failed panel from an exception.
 """
 from __future__ import annotations
 
@@ -28,8 +29,9 @@ class KeypadFrame:
     image_id: bytes
 
 
-def _failure(message: str, *, keypad_diagnostic: dict | None = None) -> BrowserInteractionError:
-    return BrowserInteractionError(message, keypad_diagnostic=keypad_diagnostic)
+def _failure(message: str, *, keypad_diagnostic: dict | None = None,
+             keypad_png: bytes | None = None) -> BrowserInteractionError:
+    return BrowserInteractionError(message, keypad_diagnostic=keypad_diagnostic, keypad_png=keypad_png)
 
 
 def _panel(driver, field_id: str):
@@ -275,6 +277,7 @@ def fill_keypad(driver, field_id: str, value: str, *, timeout: float = 45) -> No
     with _browser_step(driver, prefix + ".recognize"):
         image_deadline = min(deadline, time.monotonic() + 8)
         while True:
+            frame = None  # Never attach a previous attempt if this capture fails.
             try:
                 frame = _capture(driver, field_id)
                 mapping = recognize_keypad(frame.png)
@@ -282,7 +285,8 @@ def fill_keypad(driver, field_id: str, value: str, *, timeout: float = 45) -> No
             except KeypadRecognitionError as error:
                 if time.monotonic() >= image_deadline:
                     raise _failure("숫자 키패드 화면을 확실히 판독하지 못했습니다.",
-                                   keypad_diagnostic=error.diagnostic()) from None
+                                   keypad_diagnostic=error.diagnostic(),
+                                   keypad_png=frame.png if frame is not None else None) from None
                 # Only image readiness is retried, before any key is pressed.
                 time.sleep(min(0.2, max(0, image_deadline - time.monotonic())))
                 _ensure_bank_page(driver)
@@ -293,12 +297,14 @@ def fill_keypad(driver, field_id: str, value: str, *, timeout: float = 45) -> No
             _ensure_bank_page(driver)
             if time.monotonic() >= deadline or _length(driver, field_id) != index:
                 raise _failure("가상 키패드의 입력 진행 상태를 확인하지 못했습니다.")
+            frame = None
             try:
                 frame = _capture(driver, field_id)
                 current_mapping = recognize_keypad(frame.png)
             except KeypadRecognitionError as error:
                 raise _failure("입력 중 숫자 키패드 화면을 확실히 판독하지 못했습니다.",
-                               keypad_diagnostic=error.diagnostic()) from None
+                               keypad_diagnostic=error.diagnostic(),
+                               keypad_png=frame.png if frame is not None else None) from None
             field = _find_field(driver, field_id)
             if (_length(driver, field_id) != index or not field.is_displayed()
                     or field.is_enabled() or field.get_attribute("readonly") is None):

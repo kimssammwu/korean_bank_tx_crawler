@@ -12,6 +12,8 @@ import warnings
 
 from PIL import Image, UnidentifiedImageError
 
+from .errors import _safe_keypad_cell
+
 
 _FAILURE = "숫자 키패드 화면을 확실하게 인식하지 못했습니다."
 _REASONS = frozenset({
@@ -27,7 +29,8 @@ class KeypadRecognitionError(ValueError):
     """A fixed error message with only allowlisted, noncredential metadata."""
 
     def __init__(self, reason: str = "unrecognized_keypad", *,
-                 image_size: tuple[int, int] | None = None, image_format: str | None = None):
+                 image_size: tuple[int, int] | None = None, image_format: str | None = None,
+                 cell: dict | None = None):
         super().__init__(_FAILURE)
         self.reason = reason if type(reason) is str and reason in _REASONS else "unrecognized_keypad"
         self.image_size = (tuple(image_size) if type(image_size) in (tuple, list)
@@ -36,11 +39,18 @@ class KeypadRecognitionError(ValueError):
                            else None)
         self.image_format = (None if image_format is None else
                              image_format if type(image_format) is str and image_format in _FORMATS else "OTHER")
+        self.cell = _safe_keypad_cell(cell)
 
     def diagnostic(self) -> dict[str, object]:
-        return {"reason": self.reason,
-                "image_size": list(self.image_size) if self.image_size is not None else None,
-                "image_format": self.image_format}
+        result = {"reason": self.reason,
+                  "image_size": list(self.image_size) if self.image_size is not None else None,
+                  "image_format": self.image_format}
+        # Public metadata can be mutated by callers. Rebuild the fixed shape
+        # on every read, including a fresh bbox list, without exposing pixels.
+        cell = _safe_keypad_cell(self.cell)
+        if cell is not None:
+            result["cell"] = cell
+        return result
 
 
 _SIZE = (249, 193)
@@ -190,7 +200,8 @@ def _distance(reference: frozenset[tuple[int, int]], candidate: frozenset[tuple[
     return best
 
 
-def _recognize_cell(image: Image.Image, center: tuple[int, int]) -> str | None:
+def _recognize_cell(image: Image.Image, center: tuple[int, int], *,
+                    cell_index: int | None = None) -> str | None:
     cx, cy = center
     cell = image.crop((cx - 15, cy - 15, cx + 15, cy + 15))
     dark: set[tuple[int, int]] = set()
@@ -202,6 +213,15 @@ def _recognize_cell(image: Image.Image, center: tuple[int, int]) -> str | None:
                 dark.add((x, y))
             if b - r > 35 and g - r > 15 and b > 60:
                 blue.add((x, y))
+
+    def failure(check, box=None, *, reason="cell_shape_unrecognized", distance=None, margin=None):
+        details = {"index": cell_index, "check": check, "dark_pixels": len(dark),
+                   "blue_pixels": len(blue), "bbox": list(box) if box is not None else None}
+        if distance is not None:
+            details["distance"] = distance
+        if margin is not None:
+            details["margin"] = margin
+        return KeypadRecognitionError(reason, cell=details)
 
     if blue:
         box = _bounds(blue)
@@ -218,18 +238,24 @@ def _recognize_cell(image: Image.Image, center: tuple[int, int]) -> str | None:
                                  for dx in (-1, 0, 1) for dy in (-1, 0, 1)))
             if not blue_edge:
                 foreign_dark.add((x, y))
-        if (foreign_dark or not 180 <= len(blue) <= 270 or not 16 <= box[2] - box[0] <= 20
+        if foreign_dark:
+            raise failure("logo_foreign_dark", box)
+        if (not 180 <= len(blue) <= 270 or not 16 <= box[2] - box[0] <= 20
                 or not 16 <= box[3] - box[1] <= 20
-                or not 4 <= box[0] <= 9 or not 2 <= box[1] <= 7
-                or _distance(_BLANK, _at_origin(blue, box)) > 0.17):
-            raise KeypadRecognitionError("cell_shape_unrecognized")
+                or not 4 <= box[0] <= 9 or not 2 <= box[1] <= 7):
+            raise failure("logo_geometry", box)
+        distance = _distance(_BLANK, _at_origin(blue, box))
+        if distance > 0.17:
+            raise failure("logo_shape", box, distance=distance)
         return None
 
+    if not dark:
+        raise failure("empty")
     box = _bounds(dark)
     if (not 25 <= len(dark) <= 80 or not 5 <= box[2] - box[0] <= 11
             or not 12 <= box[3] - box[1] <= 14
             or not 9 <= box[0] <= 14 or not 5 <= box[1] <= 9):
-        raise KeypadRecognitionError("cell_shape_unrecognized")
+        raise failure("digit_geometry", box)
     shape = _at_origin(dark, box)
     # Alternate renderings of the same digit are one candidate; the confidence
     # margin below compares different digits, never two shapes of the same 1.
@@ -237,18 +263,20 @@ def _recognize_cell(image: Image.Image, center: tuple[int, int]) -> str | None:
                     for digit, references in _GLYPHS.items())
     # Both absolute resemblance and separation from the next possibility are
     # required. Having a nearest neighbour alone never authorizes a key click.
+    distance = scores[0][0]
+    margin = scores[1][0] - distance
     if scores[0][0] > 0.27:
-        raise KeypadRecognitionError("cell_shape_unrecognized")
+        raise failure("digit_shape", box, distance=distance, margin=margin)
     if scores[1][0] - scores[0][0] < 0.16:
-        raise KeypadRecognitionError("digit_ambiguous")
+        raise failure("digit_ambiguous", box, reason="digit_ambiguous", distance=distance, margin=margin)
     return scores[0][1]
 
 
 def _recognize_image(image: Image.Image) -> dict[str, tuple[int, int]]:
     result: dict[str, tuple[int, int]] = {}
     blanks = 0
-    for center in _CENTERS:
-        digit = _recognize_cell(image, center)
+    for index, center in enumerate(_CENTERS):
+        digit = _recognize_cell(image, center, cell_index=index)
         if digit is None:
             blanks += 1
         elif digit in result:
@@ -265,23 +293,29 @@ def recognize_keypad(png: bytes) -> dict[str, tuple[int, int]]:
 
     Accepted images have the observed aspect ratio at 1x through 3x scale,
     including fractional device scales. Every digit must occur exactly once, and exactly two
-    cells must match the observed blue blank symbol. No images, scores, digit
-    ordering, or credentials are written to files or included in exceptions.
+    cells must match the observed blue blank symbol. Exceptions may describe
+    one rejected cell using bounded counts, geometry and unlabeled scores;
+    images, digit ordering and credentials are never included or written here.
     """
     images, image_size, image_format = _normalizations(png)
     matches = []
-    reasons = []
+    errors = []
     for image in images:
         try:
             matches.append(_recognize_image(image))
         except KeypadRecognitionError as error:
-            reasons.append(error.reason)
+            errors.append(error)
     if not matches:
         # A completed but invalid layout, or ambiguous glyph, is more specific
         # than a rejected crop candidate's cell position/shape.
         reason = next((value for value in ("layout_incomplete", "digit_ambiguous", "cell_shape_unrecognized")
-                       if value in reasons), "unrecognized_keypad")
-        raise KeypadRecognitionError(reason, image_size=image_size, image_format=image_format)
+                       if any(error.reason == value for error in errors)), "unrecognized_keypad")
+        # Keep the first failure from the candidate that progressed furthest,
+        # within that same reason. Ties retain the original normalization order.
+        # Never combine a cell's measurements from different candidate images.
+        cells = [error.diagnostic().get("cell") for error in errors if error.reason == reason]
+        cell = max(cells, key=lambda value: value["index"] if value is not None else -1, default=None)
+        raise KeypadRecognitionError(reason, image_size=image_size, image_format=image_format, cell=cell)
     if any(match != matches[0] for match in matches[1:]):
         raise KeypadRecognitionError("layout_ambiguous", image_size=image_size, image_format=image_format)
     return matches[0]

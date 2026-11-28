@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+from pathlib import Path
+
 
 class IBKError(Exception):
     """A fixed message with context; raw notices require credential-free opt-in."""
@@ -70,6 +73,39 @@ _KEYPAD_REASONS = frozenset({
     "image_changed_during_capture",
 })
 _KEYPAD_IMAGE_FORMATS = frozenset({"PNG", "JPEG", "GIF", "WEBP", "BMP", "TIFF", "AVIF", "ICO", "OTHER"})
+_KEYPAD_CELL_CHECKS = frozenset({
+    "empty", "logo_foreign_dark", "logo_geometry", "logo_shape",
+    "digit_geometry", "digit_shape", "digit_ambiguous",
+})
+
+
+def _safe_keypad_cell(value) -> dict | None:
+    """Keep bounded pixel measurements, never a digit label, mask or input."""
+    if type(value) is not dict:
+        return None
+    index, check = value.get("index"), value.get("check")
+    if (type(index) is not int or not 0 <= index < 12
+            or type(check) is not str or check not in _KEYPAD_CELL_CHECKS):
+        return None
+    counts = [value.get("dark_pixels"), value.get("blue_pixels")]
+    if any(type(count) is not int or not 0 <= count <= 900 for count in counts):
+        return None
+    box = value.get("bbox")
+    if box is not None:
+        if (type(box) not in (list, tuple) or len(box) != 4
+                or any(type(number) is not int or not 0 <= number <= 30 for number in box)
+                or not box[0] < box[2] or not box[1] < box[3]):
+            return None
+        box = list(box)
+    result = {"index": index, "check": check, "dark_pixels": counts[0],
+              "blue_pixels": counts[1], "bbox": box}
+    for name in ("distance", "margin"):
+        if name in value:
+            number = value[name]
+            if type(number) not in (int, float) or not 0 <= number <= 1 or not math.isfinite(number):
+                return None
+            result[name] = round(float(number), 6)
+    return result
 
 
 def _safe_keypad_diagnostic(value) -> dict:
@@ -87,8 +123,12 @@ def _safe_keypad_diagnostic(value) -> dict:
         image_format = image_format if image_format in _KEYPAD_IMAGE_FORMATS else "OTHER"
     else:
         image_format = None
-    return {"reason": reason, "image_size": list(size) if size is not None else None,
-            "image_format": image_format}
+    result = {"reason": reason, "image_size": list(size) if size is not None else None,
+              "image_format": image_format}
+    cell = _safe_keypad_cell(source.get("cell"))
+    if cell is not None:
+        result["cell"] = cell
+    return result
 
 
 class BrowserInteractionError(BankUnavailable):
@@ -97,11 +137,34 @@ class BrowserInteractionError(BankUnavailable):
     code = "browser_interaction_failed"
     exit_code = 20
 
-    def __init__(self, message: str, *, keypad_diagnostic: dict | None = None, **context):
+    def __init__(self, message: str, *, keypad_diagnostic: dict | None = None,
+                 keypad_png: bytes | None = None, **context):
         super().__init__(message, **context)
         self.keypad_diagnostic = (
             _safe_keypad_diagnostic(keypad_diagnostic) if keypad_diagnostic is not None else None
         )
+        # Only the current failed panel is attached by the keypad collector.
+        # No default file write, full-page screenshot or driver reference.
+        self._keypad_png = (keypad_png if type(keypad_png) is bytes
+                            and 0 < len(keypad_png) <= 1_000_000 else None)
+
+    def save_keypad_image(self, image_path: str | Path) -> bool:
+        """Explicitly save the failed panel's original PNG, if one was retained.
+
+        This never takes a new screenshot or reopens the browser. Existing
+        files are not overwritten; invalid images or destinations raise
+        ConfigurationError. Images are excluded from normal diagnostics.
+        """
+        if self._keypad_png is None:
+            return False
+        from .keypad_storage import _image_target, _png_size, _save_png
+
+        _png_size(self._keypad_png)
+        target = _image_target(image_path)
+        if target is None:
+            raise ConfigurationError("키패드 이미지를 저장할 새 PNG 파일 경로가 필요합니다.")
+        _save_png(target, self._keypad_png)
+        return True
 
     def __str__(self) -> str:
         message = super().__str__()
@@ -118,8 +181,8 @@ class BrowserInteractionError(BankUnavailable):
     def diagnostic(self) -> dict:
         result = super().diagnostic()
         if self.keypad_diagnostic is not None:
-            # Rebuild the three fields so neither caller mutation nor a returned
-            # nested image_size list can add arbitrary diagnostic content.
+            # Rebuild allowed fields so neither caller mutation nor a returned
+            # nested list can add arbitrary diagnostic content.
             result["keypad_diagnostic"] = _safe_keypad_diagnostic(self.keypad_diagnostic)
         return result
 
