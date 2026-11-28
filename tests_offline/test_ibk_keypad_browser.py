@@ -50,6 +50,61 @@ def protected_driver(*, initial_readonly=False):
     return driver
 
 
+class KeypadDiagnosticTests(unittest.TestCase):
+    def test_existing_browser_error_context_and_inheritance_are_preserved(self):
+        error = BrowserInteractionError(
+            "Synthetic browser failure", stage="input.password.focus",
+            webdriver_error="ElementClickInterceptedException",
+            field_state={"displayed": True, "enabled": False, "readonly": True},
+            submission_attempted=False,
+        )
+        self.assertIsInstance(error, ibk.BankUnavailable)
+        self.assertEqual(error.exit_code, 20)
+        self.assertEqual(error.diagnostic(), {
+            "status": "browser_interaction_failed", "message": "Synthetic browser failure",
+            "stage": "input.password.focus", "webdriver_error": "ElementClickInterceptedException",
+            "field_state": {"displayed": True, "enabled": False, "readonly": True},
+            "submission_attempted": False,
+        })
+
+    def test_keypad_diagnostic_keeps_only_fixed_fields_and_copies_dimensions(self):
+        private = "https://invalid.example/private-keypad-token"
+        supplied = {"reason": "cell_shape_unrecognized", "image_size": [249, 193],
+                    "image_format": "PNG", "url": private, "digit_map": {"0": [64, 50]}}
+        expected = {"reason": "cell_shape_unrecognized", "image_size": [249, 193], "image_format": "PNG"}
+        error = BrowserInteractionError("Synthetic recognition failure", keypad_diagnostic=supplied)
+        supplied["image_size"][0] = 1
+        first = error.diagnostic()["keypad_diagnostic"]
+        self.assertEqual(first, expected)
+        first["image_size"][0] = 2
+        first["url"] = private
+        self.assertEqual(error.diagnostic()["keypad_diagnostic"], expected)
+        # Even mutation of the public stored metadata cannot add a raw payload.
+        error.keypad_diagnostic["url"] = private
+        self.assertNotIn(private, json.dumps(error.diagnostic()))
+
+    def test_untrusted_diagnostic_values_cannot_publish_payloads_or_unbounded_sizes(self):
+        private = "https://invalid.example/private-keypad-token"
+        invalid_sizes = (None, [], [249], [249, 193, 1], [True, 193], [249.0, 193],
+                         [0, 193], [-1, 193], [1_000_001, 193], [private, 193], {"value": private})
+        for size in invalid_sizes:
+            supplied = {"reason": private, "image_size": size, "image_format": private,
+                        "pixels": private, "credentials": private}
+            with self.subTest(size=size):
+                error = BrowserInteractionError("Synthetic recognition failure", keypad_diagnostic=supplied)
+                report = error.diagnostic()
+                self.assertEqual(report["keypad_diagnostic"], {
+                    "reason": "unrecognized_keypad", "image_size": None, "image_format": "OTHER",
+                })
+                self.assertNotIn(private, json.dumps(report))
+        for source in (private, [], False, 1):
+            with self.subTest(source_type=type(source).__name__):
+                report = BrowserInteractionError("Synthetic failure", keypad_diagnostic=source).diagnostic()
+                self.assertEqual(report["keypad_diagnostic"], {
+                    "reason": "unrecognized_keypad", "image_size": None, "image_format": None,
+                })
+
+
 class KeypadOptionTests(unittest.TestCase):
     def test_virtual_keypad_is_opt_in_and_requires_an_actual_bool(self):
         self.assertIs(browser.BrowserOptions().virtual_keypad, False)
@@ -210,6 +265,32 @@ class KeypadRoutingTests(unittest.TestCase):
         driver.fields["rnno"].click.assert_not_called()
         driver.fields["acnt_pwd"].clear.assert_not_called()
         driver.fields["acnt_pwd"].send_keys.assert_not_called()
+        driver.submit.click.assert_not_called()
+
+    def test_actual_recognition_timeout_retains_metadata_before_any_key_or_query(self):
+        driver = protected_driver()
+        frame = keypad.KeypadFrame(element(), (100.0, 100.0, 249.0, 193.0),
+                                   b"synthetic-keypad-pixels", IMAGE_ID)
+        recognition_error = keypad.KeypadRecognitionError(
+            reason="cell_shape_unrecognized", image_size=(249, 193), image_format="PNG",
+        )
+        with fast_collection(driver), \
+                patch.object(keypad, "_capture", return_value=frame), \
+                patch.object(keypad, "_length", return_value=0), \
+                patch.object(keypad, "recognize_keypad", side_effect=recognition_error), \
+                patch.object(keypad, "_click") as click:
+            with self.assertRaises(BrowserInteractionError) as caught:
+                browser.collect(driver, CREDS, START, END, timeout=1, virtual_keypad=True)
+        report = caught.exception.diagnostic()
+        self.assertEqual(report["stage"], "input.password.keypad.recognize")
+        self.assertIs(report["submission_attempted"], False)
+        self.assertEqual(report["keypad_diagnostic"], {
+            "reason": "cell_shape_unrecognized", "image_size": [249, 193], "image_format": "PNG",
+        })
+        click.assert_not_called()
+        driver.fields["acnt_pwd"].clear.assert_not_called()
+        driver.fields["acnt_pwd"].send_keys.assert_not_called()
+        driver.fields["rnno"].click.assert_not_called()
         driver.submit.click.assert_not_called()
 
     def test_keypad_authentication_notice_preserves_client_pause(self):
@@ -541,6 +622,43 @@ class KeypadStateMachineTests(unittest.TestCase):
         self.assertLessEqual(simulation.clock.now(), 1.5)
         self.assert_no_direct_input_or_submission(simulation)
 
+    def test_capture_change_timeout_preserves_reason_without_first_click(self):
+        simulation = KeypadSimulation()
+        with simulation.running():
+            simulation.capture.side_effect = keypad.KeypadRecognitionError(reason="image_changed_during_capture")
+            with self.assertRaises(BrowserInteractionError) as caught:
+                simulation.fill(timeout=1)
+        self.assertEqual(caught.exception.diagnostic()["keypad_diagnostic"], {
+            "reason": "image_changed_during_capture", "image_size": None, "image_format": None,
+        })
+        simulation.recognize.assert_not_called()
+        simulation.click.assert_not_called()
+        simulation.close.assert_not_called()
+        self.assert_no_direct_input_or_submission(simulation)
+
+    def test_recognition_failure_after_partial_input_preserves_metadata_without_retry(self):
+        simulation = KeypadSimulation()
+
+        def recognize(_):
+            if simulation.count:
+                raise keypad.KeypadRecognitionError(
+                    reason="digit_ambiguous", image_size=(371, 288), image_format="PNG",
+                )
+            return dict(simulation.mapping)
+
+        with simulation.running():
+            simulation.recognize.side_effect = recognize
+            with self.assertRaises(BrowserInteractionError) as caught:
+                simulation.fill()
+        self.assertEqual(caught.exception.stage, "input.password.keypad.recognize")
+        self.assertEqual(caught.exception.diagnostic()["keypad_diagnostic"], {
+            "reason": "digit_ambiguous", "image_size": [371, 288], "image_format": "PNG",
+        })
+        self.assertEqual(simulation.count, 1)
+        simulation.click.assert_called_once()
+        simulation.close.assert_not_called()
+        self.assert_no_direct_input_or_submission(simulation)
+
     def test_incorrect_close_outcomes_stop_without_reentering(self):
         for outcome in ("still_visible", "still_disabled", "length_changed"):
             simulation = KeypadSimulation("rnno", auto_close_at=7)
@@ -710,8 +828,11 @@ class KeypadAdapterTests(unittest.TestCase):
         geometry = [100, 200, 249, 193, 1280, 900, True]
         driver.execute_script.side_effect = [True, geometry, geometry]
         with patch.object(keypad, "_image_id", side_effect=[IMAGE_ID, CHANGED_IMAGE_ID]), \
-                self.assertRaises(keypad.KeypadRecognitionError):
+                self.assertRaises(keypad.KeypadRecognitionError) as caught:
             keypad._capture(driver, "acnt_pwd")
+        self.assertEqual(caught.exception.diagnostic(), {
+            "reason": "image_changed_during_capture", "image_size": None, "image_format": None,
+        })
         self.assertEqual(panel.captures, 1)
         driver.execute.assert_not_called()
         driver.get_screenshot_as_png.assert_not_called()

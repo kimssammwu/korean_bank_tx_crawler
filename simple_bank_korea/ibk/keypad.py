@@ -28,8 +28,8 @@ class KeypadFrame:
     image_id: bytes
 
 
-def _failure(message: str) -> BrowserInteractionError:
-    return BrowserInteractionError(message)
+def _failure(message: str, *, keypad_diagnostic: dict | None = None) -> BrowserInteractionError:
+    return BrowserInteractionError(message, keypad_diagnostic=keypad_diagnostic)
 
 
 def _panel(driver, field_id: str):
@@ -43,7 +43,9 @@ def _panel(driver, field_id: str):
 def _geometry(driver, panel) -> tuple[tuple[float, float, float, float], bool]:
     result = driver.execute_script("""
       const e = arguments[0], r = e.getBoundingClientRect();
-      return [r.x, r.y, r.width, r.height, window.innerWidth, window.innerHeight,
+      const width = Math.min(window.innerWidth, document.documentElement.clientWidth);
+      const height = Math.min(window.innerHeight, document.documentElement.clientHeight);
+      return [r.x, r.y, r.width, r.height, width, height,
               e.isConnected && getComputedStyle(e).visibility !== 'hidden'];
     """, panel)
     if (not isinstance(result, list) or len(result) != 7 or result[6] is not True
@@ -103,7 +105,7 @@ def _capture(driver, field_id: str) -> KeypadFrame:
     if not isinstance(png, bytes) or not png:
         raise _failure("숫자 키패드 화면을 읽지 못했습니다.")
     if _image_id(driver, panel) != image_id:
-        raise KeypadRecognitionError("숫자 키패드 캡처 중 이미지가 변경됐습니다.")
+        raise KeypadRecognitionError(reason="image_changed_during_capture")
     return KeypadFrame(panel, rect, png, image_id)
 
 
@@ -193,9 +195,10 @@ def fill_keypad(driver, field_id: str, value: str, *, timeout: float = 45) -> No
                 frame = _capture(driver, field_id)
                 mapping = recognize_keypad(frame.png)
                 break
-            except KeypadRecognitionError:
+            except KeypadRecognitionError as error:
                 if time.monotonic() >= image_deadline:
-                    raise _failure("숫자 키패드 화면을 확실히 판독하지 못했습니다.") from None
+                    raise _failure("숫자 키패드 화면을 확실히 판독하지 못했습니다.",
+                                   keypad_diagnostic=error.diagnostic()) from None
                 # Only image readiness is retried, before any key is pressed.
                 time.sleep(min(0.2, max(0, image_deadline - time.monotonic())))
                 _ensure_bank_page(driver)
@@ -209,8 +212,9 @@ def fill_keypad(driver, field_id: str, value: str, *, timeout: float = 45) -> No
             try:
                 frame = _capture(driver, field_id)
                 current_mapping = recognize_keypad(frame.png)
-            except KeypadRecognitionError:
-                raise _failure("입력 중 숫자 키패드 화면을 확실히 판독하지 못했습니다.") from None
+            except KeypadRecognitionError as error:
+                raise _failure("입력 중 숫자 키패드 화면을 확실히 판독하지 못했습니다.",
+                               keypad_diagnostic=error.diagnostic()) from None
             if frame.image_id != image_id or current_mapping != mapping:
                 raise _failure("입력 중 숫자 키패드 배치가 변경됐습니다.")
 

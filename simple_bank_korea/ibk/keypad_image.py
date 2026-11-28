@@ -1,6 +1,6 @@
 """Recognize the observed IBK numeric keypad from its rendered pixels only.
 
-This deliberately supports one 249 x 193 layout and its 2x screenshots. It
+This deliberately supports one 249 x 193 layout and 1x through 3x screenshots. It
 does not read bank JavaScript state, hidden fields, or key-allocation responses.
 Small masks below were transcribed from credential-free rendered key cells;
 the full bank page and its central logo are not distributed with the library.
@@ -13,11 +13,36 @@ import warnings
 from PIL import Image, UnidentifiedImageError
 
 
-class KeypadRecognitionError(ValueError):
-    """The pixels do not unambiguously match the supported numeric layout."""
-
-
 _FAILURE = "숫자 키패드 화면을 확실하게 인식하지 못했습니다."
+_REASONS = frozenset({
+    "unrecognized_keypad", "image_decode_failed", "unsupported_image_format",
+    "unsupported_image_size", "image_not_opaque", "cell_shape_unrecognized",
+    "digit_ambiguous", "layout_incomplete", "layout_ambiguous",
+    "image_changed_during_capture",
+})
+_FORMATS = frozenset({"PNG", "JPEG", "GIF", "WEBP", "BMP", "TIFF", "AVIF", "ICO", "OTHER"})
+
+
+class KeypadRecognitionError(ValueError):
+    """A fixed error message with only allowlisted, noncredential metadata."""
+
+    def __init__(self, reason: str = "unrecognized_keypad", *,
+                 image_size: tuple[int, int] | None = None, image_format: str | None = None):
+        super().__init__(_FAILURE)
+        self.reason = reason if type(reason) is str and reason in _REASONS else "unrecognized_keypad"
+        self.image_size = (tuple(image_size) if type(image_size) in (tuple, list)
+                           and len(image_size) == 2
+                           and all(type(value) is int and 1 <= value <= 1_000_000 for value in image_size)
+                           else None)
+        self.image_format = (None if image_format is None else
+                             image_format if type(image_format) is str and image_format in _FORMATS else "OTHER")
+
+    def diagnostic(self) -> dict[str, object]:
+        return {"reason": self.reason,
+                "image_size": list(self.image_size) if self.image_size is not None else None,
+                "image_format": self.image_format}
+
+
 _SIZE = (249, 193)
 _CENTERS = (
     (64, 50), (105, 50), (146, 50), (187, 50),
@@ -77,23 +102,39 @@ _GLYPHS = {digit: _points(rows) for digit, rows in _GLYPH_ROWS.items()}
 _BLANK = _points(_BLANK_ROWS)
 
 
-def _normalizations(data: bytes) -> tuple[Image.Image, ...]:
+def _normalizations(data: bytes) -> tuple[tuple[Image.Image, ...], tuple[int, int], str]:
     if not isinstance(data, bytes) or not data or len(data) > 1_000_000:
-        raise KeypadRecognitionError(_FAILURE)
+        raise KeypadRecognitionError("image_decode_failed")
+    image_size = None
+    image_format = None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(data)) as source:
                 width, height = source.size
-                scale = next((factor for factor in (1, 2)
+                image_size, image_format = source.size, source.format
+                if source.format not in {"PNG", "JPEG"}:
+                    raise KeypadRecognitionError("unsupported_image_format", image_size=image_size,
+                                                 image_format=image_format)
+                scale = next((factor for factor in (1, 2, 3)
                               if abs(width - _SIZE[0] * factor) <= 1
                               and abs(height - _SIZE[1] * factor) <= 1), None)
-                if source.format not in {"PNG", "JPEG"} or scale is None:
-                    raise KeypadRecognitionError(_FAILURE)
+                # Fractional device scales must describe one common scale in
+                # [1, 3], allowing only the half-pixel rounding of each size.
+                # The existing integer edge-crop alternatives remain separate.
+                lower = max(1.0, (width - 0.5) / _SIZE[0], (height - 0.5) / _SIZE[1])
+                upper = min(3.0, (width + 0.5) / _SIZE[0], (height + 0.5) / _SIZE[1])
+                if scale is None and lower > upper:
+                    raise KeypadRecognitionError("unsupported_image_size", image_size=image_size,
+                                                 image_format=image_format)
                 rgba = source.convert("RGBA")
                 if rgba.getchannel("A").getextrema() != (255, 255):
-                    raise KeypadRecognitionError(_FAILURE)
+                    raise KeypadRecognitionError("image_not_opaque", image_size=image_size,
+                                                 image_format=image_format)
                 image = rgba.convert("RGB")
+                if scale is None:
+                    normalized = image.resize(_SIZE, getattr(Image, "Resampling", Image).LANCZOS)
+                    return (normalized,), image_size, image_format
                 # A one-pixel crop/rounding discrepancy must not stretch every
                 # glyph. Pad/crop the outer edge before integer-DPR reduction.
                 target = (_SIZE[0] * scale, _SIZE[1] * scale)
@@ -104,18 +145,21 @@ def _normalizations(data: bytes) -> tuple[Image.Image, ...]:
                     for y in y_offsets:
                         canvas = Image.new("RGB", target, "white")
                         canvas.paste(image, (x, y))
-                        if scale == 2:
+                        if scale != 1:
                             canvas = canvas.resize(_SIZE, getattr(Image, "Resampling", Image).LANCZOS)
                         normalized.append(canvas)
-                return tuple(normalized)
+                return tuple(normalized), image_size, image_format
+    except KeypadRecognitionError:
+        raise
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError,
             Image.DecompressionBombWarning):
-        raise KeypadRecognitionError(_FAILURE) from None
+        raise KeypadRecognitionError("image_decode_failed", image_size=image_size,
+                                     image_format=image_format) from None
 
 
 def _bounds(points: set[tuple[int, int]]) -> tuple[int, int, int, int]:
     if not points:
-        raise KeypadRecognitionError(_FAILURE)
+        raise KeypadRecognitionError("cell_shape_unrecognized")
     return (min(x for x, _ in points), min(y for _, y in points),
             max(x for x, _ in points) + 1, max(y for _, y in points) + 1)
 
@@ -151,24 +195,39 @@ def _recognize_cell(image: Image.Image, center: tuple[int, int]) -> str | None:
 
     if blue:
         box = _bounds(blue)
-        if (dark or not 180 <= len(blue) <= 270 or not 16 <= box[2] - box[0] <= 20
+        # Independent captures contain desaturated blue edge pixels such as
+        # (152, 178, 179) and (148, 161, 177), also counted as neutral. Such
+        # pixels are part of the blue mark only when immediately adjacent to
+        # its blue mask. Genuine grey/black strokes remain disallowed, as do
+        # blue pixels outside the mark. Numeric matching thresholds are intact.
+        foreign_dark = set()
+        for x, y in dark:
+            r, g, b = cell.getpixel((x, y))
+            blue_edge = (g > r and b - r >= 15
+                         and any((x + dx, y + dy) in blue
+                                 for dx in (-1, 0, 1) for dy in (-1, 0, 1)))
+            if not blue_edge:
+                foreign_dark.add((x, y))
+        if (foreign_dark or not 180 <= len(blue) <= 270 or not 16 <= box[2] - box[0] <= 20
                 or not 16 <= box[3] - box[1] <= 20
                 or not 4 <= box[0] <= 9 or not 2 <= box[1] <= 7
                 or _distance(_BLANK, _at_origin(blue, box)) > 0.17):
-            raise KeypadRecognitionError(_FAILURE)
+            raise KeypadRecognitionError("cell_shape_unrecognized")
         return None
 
     box = _bounds(dark)
     if (not 25 <= len(dark) <= 80 or not 5 <= box[2] - box[0] <= 11
             or not 12 <= box[3] - box[1] <= 14
             or not 9 <= box[0] <= 14 or not 5 <= box[1] <= 9):
-        raise KeypadRecognitionError(_FAILURE)
+        raise KeypadRecognitionError("cell_shape_unrecognized")
     shape = _at_origin(dark, box)
     scores = sorted((_distance(reference, shape), digit) for digit, reference in _GLYPHS.items())
     # Both absolute resemblance and separation from the next possibility are
     # required. Having a nearest neighbour alone never authorizes a key click.
-    if scores[0][0] > 0.27 or scores[1][0] - scores[0][0] < 0.16:
-        raise KeypadRecognitionError(_FAILURE)
+    if scores[0][0] > 0.27:
+        raise KeypadRecognitionError("cell_shape_unrecognized")
+    if scores[1][0] - scores[0][0] < 0.16:
+        raise KeypadRecognitionError("digit_ambiguous")
     return scores[0][1]
 
 
@@ -180,28 +239,36 @@ def _recognize_image(image: Image.Image) -> dict[str, tuple[int, int]]:
         if digit is None:
             blanks += 1
         elif digit in result:
-            raise KeypadRecognitionError(_FAILURE)
+            raise KeypadRecognitionError("layout_incomplete")
         else:
             result[digit] = center
     if set(result) != set("0123456789") or blanks != 2:
-        raise KeypadRecognitionError(_FAILURE)
+        raise KeypadRecognitionError("layout_incomplete")
     return result
 
 
 def recognize_keypad(png: bytes) -> dict[str, tuple[int, int]]:
     """Return digit -> center in 249 x 193 CSS-local coordinates, or fail.
 
-    Accepted images have the observed size (optionally rounded by one pixel)
-    or its 2x equivalent. Every digit must occur exactly once, and exactly two
+    Accepted images have the observed aspect ratio at 1x through 3x scale,
+    including fractional device scales. Every digit must occur exactly once, and exactly two
     cells must match the observed blue blank symbol. No images, scores, digit
     ordering, or credentials are written to files or included in exceptions.
     """
+    images, image_size, image_format = _normalizations(png)
     matches = []
-    for image in _normalizations(png):
+    reasons = []
+    for image in images:
         try:
             matches.append(_recognize_image(image))
-        except KeypadRecognitionError:
-            continue
-    if not matches or any(match != matches[0] for match in matches[1:]):
-        raise KeypadRecognitionError(_FAILURE)
+        except KeypadRecognitionError as error:
+            reasons.append(error.reason)
+    if not matches:
+        # A completed but invalid layout, or ambiguous glyph, is more specific
+        # than a rejected crop candidate's cell position/shape.
+        reason = next((value for value in ("layout_incomplete", "digit_ambiguous", "cell_shape_unrecognized")
+                       if value in reasons), "unrecognized_keypad")
+        raise KeypadRecognitionError(reason, image_size=image_size, image_format=image_format)
+    if any(match != matches[0] for match in matches[1:]):
+        raise KeypadRecognitionError("layout_ambiguous", image_size=image_size, image_format=image_format)
     return matches[0]
