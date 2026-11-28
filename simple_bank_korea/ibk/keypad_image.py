@@ -8,6 +8,7 @@ the full bank page and its central logo are not distributed with the library.
 from __future__ import annotations
 
 from io import BytesIO
+import math
 import warnings
 
 from PIL import Image, UnidentifiedImageError
@@ -120,6 +121,16 @@ def _points(rows: tuple[str, ...]) -> frozenset[tuple[int, int]]:
 _GLYPHS = {digit: (_points(rows),) for digit, rows in _GLYPH_ROWS.items()}
 _GLYPHS["1"] += (_points(_THIN_ONE_ROWS),)
 _BLANK = _points(_BLANK_ROWS)
+
+_MAX_DIGIT_DISTANCE = 0.27
+# For candidate C and reference R, Jaccard similarity cannot exceed |C|/|R|.
+# A candidate must therefore contain at least (1 - distance_limit) * |R|
+# pixels to pass. Derive this necessary prefilter from the smallest reference
+# (currently 26 pixels -> 19), rather than rejecting valid sparse shapes at 25.
+# Every surviving cell must still pass geometry, shape, margin and layout checks.
+_MIN_DARK_PIXELS = math.ceil(
+    (1 - _MAX_DIGIT_DISTANCE) * min(len(shape) for variants in _GLYPHS.values() for shape in variants)
+)
 
 
 def _normalizations(data: bytes) -> tuple[tuple[Image.Image, ...], tuple[int, int], str]:
@@ -252,7 +263,7 @@ def _recognize_cell(image: Image.Image, center: tuple[int, int], *,
     if not dark:
         raise failure("empty")
     box = _bounds(dark)
-    if (not 25 <= len(dark) <= 80 or not 5 <= box[2] - box[0] <= 11
+    if (not _MIN_DARK_PIXELS <= len(dark) <= 80 or not 5 <= box[2] - box[0] <= 11
             or not 12 <= box[3] - box[1] <= 14
             or not 9 <= box[0] <= 14 or not 5 <= box[1] <= 9):
         raise failure("digit_geometry", box)
@@ -265,7 +276,7 @@ def _recognize_cell(image: Image.Image, center: tuple[int, int], *,
     # required. Having a nearest neighbour alone never authorizes a key click.
     distance = scores[0][0]
     margin = scores[1][0] - distance
-    if scores[0][0] > 0.27:
+    if scores[0][0] > _MAX_DIGIT_DISTANCE:
         raise failure("digit_shape", box, distance=distance, margin=margin)
     if scores[1][0] - scores[0][0] < 0.16:
         raise failure("digit_ambiguous", box, reason="digit_ambiguous", distance=distance, margin=margin)
