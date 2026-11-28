@@ -2,6 +2,7 @@ beautifulsoup4>=4.9.0
 requests>=2.25.0
 python-dateutil>=2.8.0
 pillow>=8.0.0
-selenium
+selenium>=4.11,<5
 webdriver-manager
-typing_extensions>=4.0.0
+typing_extensions>=4.4.0
+tzdata>=2024.1

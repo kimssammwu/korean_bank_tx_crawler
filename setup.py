@@ -2,7 +2,7 @@ from setuptools import setup, find_namespace_packages
 import os
 
 REQ_FILE = 'requirements.txt'
-VERSION = '0.4.1'
+VERSION = '0.5.0a1'
 
 def get_requires():
     thisdir = os.path.dirname(__file__)
@@ -11,15 +11,15 @@ def get_requires():
 
 setup(name='korean_bank_tx_crawler',
       version=VERSION,
-      url='https://github.com/promet99/korean_bank_tx_crawler',
+      url='https://github.com/kimssammwu/korean_bank_tx_crawler',
       license='MIT',
       author='Junbum Lee',
       author_email='jun@beomi.net',
       description='Crawling Korea bank transactions',
       project_urls={
-          'Source': 'https://github.com/promet99/korean_bank_tx_crawler',
-          'Bug Tracker': 'https://github.com/promet99/korean_bank_tx_crawler/issues',
-          'Changelog': 'https://github.com/promet99/korean_bank_tx_crawler#변경-이력-changelog',
+          'Source': 'https://github.com/kimssammwu/korean_bank_tx_crawler',
+          'Upstream': 'https://github.com/promet99/korean_bank_tx_crawler',
+          'Changelog': 'https://github.com/kimssammwu/korean_bank_tx_crawler#변경-이력-changelog',
       },
       packages=find_namespace_packages(include=['simple_bank_korea', 'simple_bank_korea.*'], exclude=['*.assets', 'simple_bank_korea.kb.assets', 'simple_bank_korea.hana.assets', 'simple_bank_korea.woori.assets']),
       package_data={
@@ -32,6 +32,7 @@ setup(name='korean_bank_tx_crawler',
       long_description_content_type="text/markdown",
       zip_safe=False,
       install_requires=get_requires(),
+      python_requires='>=3.10',
       include_package_data=True,
       classifiers=[
             "Programming Language :: Python :: 3",

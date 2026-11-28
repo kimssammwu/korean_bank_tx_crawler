@@ -5,17 +5,26 @@
 
 원본 프로젝트: [beomi/simple_bank_korea](https://github.com/beomi/simple_bank_korea)
 
+이 저장소는 [promet99/korean_bank_tx_crawler](https://github.com/promet99/korean_bank_tx_crawler)를
+포크하여 **기업은행 개인계좌 조회를 실험적으로 추가한 버전**입니다.
+IBK의 실제 계좌 인증·수집과 headless 실행은 아직 검증하지 않았습니다.
+현재 조회 입력 화면 확인과 합성 데이터 기반 오프라인 검증을 완료했습니다.
+
 ## 지원 은행
 
 - `kb` : KB국민은행
 - `hana` : 하나은행
 - `woori` : 우리은행
+- `ibk` : IBK기업은행 개인 원화계좌 — 실험적 지원, 실계좌 수집 미검증
 
 ## 설치
 
 ```bash
-pip install -U korean_bank_tx_crawler
+pip install "git+https://github.com/kimssammwu/korean_bank_tx_crawler.git@feat/ibk-library"
 ```
+
+Python 3.10 이상이 필요합니다. 이 포크의 IBK 기능은 기존 PyPI 배포본에 포함되지 않습니다.
+개발 시에는 저장소를 clone한 뒤 `python -m pip install -e .`로 설치합니다.
 
 ## 필요한 것
 
@@ -47,11 +56,72 @@ for tx in transactions:
   - `kb`, `kookmin`, `국민`, `국민은행`
   - `hana`, `hanabank`, `하나`, `하나은행`
   - `woori`, `wooribank`, `우리`, `우리은행`
+  - `ibk`, `기업`, `기업은행`, `IBK기업은행`
 - `bank_num`: 계좌번호 문자열
 - `birthday`: 생년월일 6자리 문자열. 예: `900101`
 - `password`: 계좌 비밀번호 4자리 문자열
 - `days`: 최근 몇 일 거래내역을 가져올지. 기본값 `30`
-- `headless`: 브라우저 화면 없이 실행할지 여부. 기본값 `True`
+- `headless`: 브라우저 화면 없이 실행할지 여부. 하나·우리은행 기본값 `True`, IBK 기본값 `False`
+
+## 기업은행 사용하기
+
+계좌번호·생년월일·비밀번호는 문자열로 전달합니다. 앞자리 0을 잃은 정수 값을 추측해서
+은행에 제출하지 않도록 IBK는 정수 인증정보를 거부합니다.
+
+```python
+import os
+from simple_bank_korea import get_transactions
+
+transactions = get_transactions(
+    bank_name="ibk",
+    bank_num=os.environ["IBK_ACCOUNT"],
+    birthday=os.environ["IBK_BIRTHDAY"],
+    password=os.environ["IBK_PASSWORD"],
+    days=7,
+    headless=False,
+)
+```
+
+기존 라이브러리와 같은 `list[dict]`를 최신 거래순으로 반환합니다.
+IBK의 `date`는 호환성을 위해 시간대 표시가 없는 한국시간이며,
+`time_precision`으로 날짜·분·초 중 원문이 제공한 정밀도를 구분합니다.
+알 수 없는 잔액은 `None`이고, 내용이 같은 거래도 모두 보존합니다.
+
+현재 잔액과 시간대가 포함된 거래시각이 필요하면 `get_snapshot()`을 사용합니다.
+
+```python
+from simple_bank_korea.ibk import IBKClient
+
+client = IBKClient(headless=False)
+snapshot = client.get_snapshot(
+    bank_num=os.environ["IBK_ACCOUNT"],
+    birthday=os.environ["IBK_BIRTHDAY"],
+    password=os.environ["IBK_PASSWORD"],
+    days=7,
+)
+print(snapshot.current_balance)  # 거래행의 마지막 잔액과 별도로 관찰
+print(snapshot.observed_at)      # 시간대 정보 포함
+```
+
+이 라이브러리는 인증정보·거래내역을 파일에 저장하거나 예약 실행을 등록하지 않습니다.
+`IBKClient`는 인증 오류나 최초 제출 후 응답 미확인 시 **동일 인스턴스의 다음 조회를 중지**합니다.
+새 인스턴스나 새 프로세스에는 상태가 이어지지 않으므로, 예약 작업에서는 호출 앱이 중지 상태를
+보존해야 합니다. 단순 함수 `get_transactions()`는 호출마다 새 인스턴스를 만듭니다.
+
+인증 없이 진입 화면만 점검하려면:
+
+```python
+from simple_bank_korea.ibk import diagnose
+print(diagnose())
+```
+
+`form_visible`은 입력 폼 확인을 의미하며 인증·수집 성공을 뜻하지 않습니다.
+필수 보안프로그램, 읽기 전용 보안 입력기, 미지원 결과 구조는 추가 환경 확인이 필요합니다.
+현재 코드가 모든 환경에서 동작한다고 가정하지 마세요.
+
+상세 API·예외·검증 범위는 [기업은행 안내](docs/ibk.md)에 있습니다.
+실행 예제는 [examples/ibk_query.py](examples/ibk_query.py)이며,
+`--query`를 지정할 때만 인증정보를 입력받아 조회합니다.
 
 ## 반환값
 
@@ -96,6 +166,20 @@ HANA_PASSWORD=1234
 ./venv/bin/python run_usage_hana.py
 ```
 
+## 오프라인 테스트
+
+```bash
+python -m pip install -e .
+python -m unittest discover -s tests_offline -v
+```
+
+이 경로의 테스트는 합성 HTML과 모의 드라이버만 사용합니다. 실제 은행 요청과 인증정보가
+필요하지 않습니다. GitHub Actions도 이 경로만 실행합니다.
+
+루트의 기존 `test_hana_submit.py`, `test_woori_submit.py`, `test_woori_debug.py`, `tests.py`는
+실은행에 접속하는 수동 점검 스크립트입니다. 오프라인 테스트에 포함하지 마세요.
+`pytest.ini`는 기본 수집 경로를 `tests_offline`으로 제한합니다.
+
 ## 주의
 
 - 이 라이브러리는 은행 웹페이지 구조가 바뀌면 바로 깨질 수 있습니다.
@@ -104,6 +188,16 @@ HANA_PASSWORD=1234
 - 민감한 정보는 로컬 환경에서만 다루세요.
 
 ## 변경 이력 (Changelog)
+
+### `0.5.0a1` — IBK 실험적 지원
+
+- 공통 `get_transactions()`에 기업은행 별칭 추가, 기존 은행 import를 호출 시점으로 이동
+- `simple_bank_korea.ibk`의 `IBKClient`, `get_snapshot()`, `diagnose()` 추가
+- 결과 계좌·기간·총건수·페이지와 개별 거래의 날짜·금액·정밀도 검증
+- 정상 0건과 실패 구분, 동일 거래 보존, 인증·응답 미확인 후 인스턴스 조회 일시정지
+- 임시 브라우저 프로필 기본값, 인증정보·DB 저장과 독립된 라이브러리 구조
+- Python 3.10 이상 명시, 오프라인 테스트·패키지 빌드 CI 추가
+- 실제 IBK 계좌 수집과 무인 실행은 검증 대기 중
 
 ### `0.4.1` — 2026-06-11
 - **타입 힌트 추가** (PEP 561): 모든 크롤러 함수에 완전한 타입 어노테이션 적용

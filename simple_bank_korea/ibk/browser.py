@@ -1,0 +1,349 @@
+"""Selenium adapter. No security checks or bank-side scripts are disabled.
+
+The live success-page layout remains unverified. Unknown or partial results
+must fail closed instead of being written as a successful empty statement.
+"""
+from __future__ import annotations
+
+import re
+import time
+import math
+import os
+import stat
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlsplit
+
+from ._credentials import Credentials
+from .errors import (AuthenticationError, BankUnavailable, ConfigurationError,
+                     IBKError, IncompleteResult, ParseError, QueryUnconfirmed, SecurityProgramRequired)
+from .models import KST, Snapshot
+from .validation import validate_snapshot
+
+QUICK_URL = "https://mybank.ibk.co.kr/uib/jsp/guest/qcs/qcs10/qcs1010/PQCS101000_i.jsp"
+ALLOWED_HOSTS = {"mybank.ibk.co.kr", "kiup.ibk.co.kr"}
+FIELD_NAMES = {"account": "in_cus_acn", "password": "acnt_pwd", "birthday": "rnno"}
+
+
+@dataclass(frozen=True)
+class BrowserOptions:
+    profile_dir: Path | None = None
+    headless: bool = False
+    timeout: float = 45.0
+    binary: str | None = None
+    driver_path: str | None = None
+    max_pages: int = 100
+
+
+def validate_options(options: BrowserOptions) -> None:
+    if type(options.headless) is not bool:
+        raise ConfigurationError("headless는 bool이어야 합니다.")
+    if (type(options.timeout) not in (int, float) or not math.isfinite(options.timeout)
+            or not 1 <= options.timeout <= 180):
+        raise ConfigurationError("제한시간은 1~180초 사이의 유한한 숫자여야 합니다.")
+    if type(options.max_pages) is not int or not 1 <= options.max_pages <= 100:
+        raise ConfigurationError("max_pages는 첫 페이지를 포함하여 1~100 사이의 정수여야 합니다.")
+    for path in (options.binary, options.driver_path):
+        if path is not None and (not isinstance(path, str) or not path.strip() or "\x00" in path):
+            raise ConfigurationError("브라우저·드라이버 경로는 비어 있지 않은 문자열이어야 합니다.")
+
+
+def _private_profile(path: Path) -> Path:
+    try:
+        path = Path(path).expanduser().absolute()
+        if path.is_symlink():
+            raise ConfigurationError("조회 전용 프로필에 심볼릭 링크를 사용할 수 없습니다.")
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        info = path.stat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ConfigurationError("조회 전용 프로필 디렉터리가 필요합니다.")
+        if os.name == "posix" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077):
+            raise ConfigurationError("조회 프로필은 사용자 소유·권한 700인 전용 디렉터리여야 합니다.")
+        return path
+    except (OSError, TypeError, ValueError):
+        raise ConfigurationError("조회 전용 브라우저 프로필을 준비하지 못했습니다.") from None
+
+
+def classify_location(url: str, visible_text: str = "") -> str:
+    location = urlsplit(url)
+    if location.hostname not in ALLOWED_HOSTS or location.scheme != "https":
+        return "unexpected_location"
+    if "/common/install" in location.path or "프로그램 통합설치" in visible_text:
+        return "security_program_required"
+    return "bank_page"
+
+
+@contextmanager
+def open_browser(options: BrowserOptions):
+    validate_options(options)
+    try:
+        from selenium import webdriver
+        from selenium.webdriver.chrome.service import Service
+    except ImportError:
+        raise ConfigurationError("Selenium이 필요합니다. 프로젝트를 가상환경에 설치하세요.") from None
+    temporary_profile = tempfile.TemporaryDirectory(prefix="ibk-query-", ignore_cleanup_errors=True) if options.profile_dir is None else None
+    try:
+        profile = _private_profile(Path(temporary_profile.name) if temporary_profile else options.profile_dir)
+    except BaseException:
+        if temporary_profile:
+            temporary_profile.cleanup()
+        raise
+    chrome_options = webdriver.ChromeOptions()
+    chrome_options.add_argument("--user-data-dir=" + str(profile))
+    chrome_options.add_argument("--window-size=1280,900")
+    if options.headless:
+        chrome_options.add_argument("--headless=new")
+    if options.binary:
+        chrome_options.binary_location = options.binary
+    driver = None
+    try:
+        service = Service(executable_path=options.driver_path) if options.driver_path else Service()
+        driver = webdriver.Chrome(service=service, options=chrome_options)
+        driver.set_page_load_timeout(options.timeout)
+        yield driver
+    except IBKError:
+        raise
+    except Exception:
+        raise BankUnavailable("브라우저 실행 또는 통신에 실패했습니다.") from None
+    finally:
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if temporary_profile:
+            temporary_profile.cleanup()
+
+
+def _check_alert(driver) -> None:
+    from selenium.common.exceptions import NoAlertPresentException
+    try:
+        text = driver.switch_to.alert.text
+    except NoAlertPresentException:
+        return
+    compact = re.sub(r"\s+", "", text)
+    if (re.search(r"(비밀번호|생년월일|주민|계좌).{0,35}(오류|다릅니다|불일치|틀렸|잘못|일치하지|올바르지)", compact)
+            or any(term in compact for term in ("본인확인에실패", "인증에실패", "인증오류"))):
+        raise AuthenticationError("은행에서 인증 오류를 알렸습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.")
+    if any(word in text for word in ("프로그램 설치", "보안프로그램", "nProtect")):
+        raise SecurityProgramRequired("은행에서 보안프로그램 설치를 요구했습니다.")
+    raise BankUnavailable("은행 안내창이 표시됐습니다. 일반 브라우저에서 확인하세요.")
+
+
+def _ensure_bank_page(driver) -> None:
+    _check_alert(driver)
+    body = driver.find_elements("tag name", "body")
+    text = body[0].text if body else ""
+    state = classify_location(driver.current_url, text)
+    if state == "security_program_required":
+        raise SecurityProgramRequired("IBK 보안프로그램 설치 페이지로 이동했습니다.")
+    if state != "bank_page":
+        raise BankUnavailable("예상한 IBK HTTPS 페이지에 도달하지 못했습니다.")
+
+
+def _find_field(driver, name: str):
+    candidates = driver.find_elements("id", name)
+    if not candidates:
+        candidates = driver.find_elements("name", name)
+    visible = [element for element in candidates if element.is_displayed()]
+    if len(visible) != 1:
+        raise ParseError("조회 입력란을 정확히 식별하지 못했습니다.")
+    return visible[0]
+
+
+def probe_page(driver, *, seconds: float = 15, clock: Callable[[], float] = time.monotonic,
+               sleep: Callable[[float], None] = time.sleep) -> dict:
+    """Observe long enough to detect delayed install redirects; never authenticate."""
+    deadline = clock() + seconds
+    latest = {"scope": "entry_page_only", "status": "not_ready", "fields": [], "readonly_fields": []}
+    while True:
+        try:
+            _ensure_bank_page(driver)
+        except SecurityProgramRequired:
+            return {**latest, "status": "security_program_required", "fields": [], "readonly_fields": []}
+        fields, readonly = [], []
+        for label, name in FIELD_NAMES.items():
+            try:
+                element = _find_field(driver, name)
+            except ParseError:
+                continue
+            if element.is_enabled():
+                fields.append(label)
+            if element.get_attribute("readonly") is not None:
+                readonly.append(label)
+        latest = {**latest, "status": "form_visible" if len(fields) == 3 else "not_ready",
+                  "fields": fields, "readonly_fields": readonly}
+        if clock() >= deadline:
+            return latest
+        sleep(min(0.5, max(0, deadline - clock())))
+
+
+def doctor(options: BrowserOptions, *, observe_seconds: float = 15) -> dict:
+    if type(observe_seconds) not in (int, float) or not math.isfinite(observe_seconds) or not 1 <= observe_seconds <= 60:
+        raise ConfigurationError("관찰 시간은 1~60초 사이여야 합니다.")
+    with open_browser(options) as driver:
+        driver.get(QUICK_URL)
+        result = probe_page(driver, seconds=observe_seconds)
+        result["browser_version"] = driver.capabilities.get("browserVersion", "unknown")
+        result["checked_at"] = datetime.now(KST).isoformat()
+        result["headless"] = options.headless
+        return result
+
+
+def _select_date(driver, prefix: str, value: date) -> None:
+    from selenium.webdriver.support.ui import Select
+    for suffix, number in (("yy", value.year), ("mm", value.month), ("dd", value.day)):
+        element = _find_field(driver, prefix + "_" + suffix)
+        if element.tag_name.lower() != "select":
+            raise ParseError("예상한 조회기간 선택 요소가 아닙니다.")
+        selector = Select(element)
+        matches = [o for o in selector.options if re.fullmatch(r"\s*0*" + str(number) + r"\s*", o.text)]
+        if len(matches) != 1:
+            raise ParseError("조회기간을 화면의 선택지에서 지정하지 못했습니다.")
+        selector.select_by_visible_text(matches[0].text)
+
+
+def _choose_all_transactions(driver) -> None:
+    candidates = [e for e in driver.find_elements("css selector", "input[type='radio']")
+                  if e.is_displayed() and "전체내역" in (e.accessible_name or "")]
+    if len(candidates) != 1:
+        raise ParseError("전체 거래내역 선택 요소를 식별하지 못했습니다.")
+    if not candidates[0].is_selected():
+        candidates[0].click()
+
+
+def _result_html(driver) -> str:
+    # Keep result metadata, pager semantics and alert roles together. Remove
+    # form values and CSS-hidden nodes in an in-memory clone, never the live DOM.
+    return driver.execute_script("""
+      const visible = e => !!(e.getClientRects().length) &&
+        getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+      const clone = document.body.cloneNode(true);
+      const original = Array.from(document.body.querySelectorAll('*'));
+      const copied = Array.from(clone.querySelectorAll('*'));
+      const omit = new Set(['INPUT','SELECT','TEXTAREA','SCRIPT','STYLE','IFRAME','FRAME','OBJECT','EMBED']);
+      for (let i = original.length - 1; i >= 0; i--) {
+        if (omit.has(original[i].tagName) || !visible(original[i])) copied[i].remove();
+      }
+      return clone.outerHTML;
+    """)
+
+
+def validate_page_context(page, credentials: Credentials, start: date, end: date) -> None:
+    if page.account_number is None:
+        raise IncompleteResult("결과의 계좌번호를 확인하지 못했습니다.")
+    digits = re.sub(r"[\s-]", "", page.account_number)
+    if digits != credentials.account:
+        raise IncompleteResult("조회 결과의 계좌번호를 정확히 대조하지 못했습니다.")
+    if page.period_start != start or page.period_end != end:
+        raise IncompleteResult("결과에 표시된 조회기간이 요청 기간과 일치하지 않습니다.")
+
+
+def _signature(page) -> tuple:
+    return tuple((tx.date.isoformat(), tx.amount, tx.balance, tx.transaction_by, tx.time_precision)
+                 for tx in page.transactions)
+
+
+def _read_result(driver, credentials: Credentials, start: date, end: date,
+                 timeout: float, previous: tuple | None = None):
+    from .parser import parse_page
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        _ensure_bank_page(driver)
+        try:
+            page = parse_page(_result_html(driver))
+            validate_page_context(page, credentials, start, end)
+            if previous is None or _signature(page) != previous:
+                return page
+        except (ParseError, IncompleteResult) as error:
+            last_error = error
+        time.sleep(0.5)
+    if last_error:
+        raise last_error
+    raise IncompleteResult("조회 결과 또는 페이지 변경을 확인하지 못했습니다.")
+
+
+def _next_page(driver) -> None:
+    controls = driver.find_elements("css selector", "a,button,input[type='button']")
+    names = {"다음", "다음페이지", "다음 페이지", "다음페이지로 이동", "다음 페이지로 이동"}
+    matches = [e for e in controls if e.is_displayed() and e.is_enabled()
+               and e.get_attribute("aria-disabled") != "true"
+               and (e.accessible_name or "").strip() in names]
+    if len(matches) != 1:
+        raise IncompleteResult("다음 페이지 이동 방법을 확인하지 못했습니다.")
+    matches[0].click()
+
+
+def collect(driver, credentials: Credentials, start: date, end: date, *, timeout: float = 45, max_pages: int = 100) -> Snapshot:
+    validate_options(BrowserOptions(timeout=timeout, max_pages=max_pages))
+    credentials.validate()
+    if type(start) is not date or type(end) is not date or end < start:
+        raise ConfigurationError("조회 종료일이 시작일보다 이릅니다.")
+    driver.get(QUICK_URL)
+    probe = probe_page(driver)
+    if probe["status"] == "security_program_required":
+        raise SecurityProgramRequired("IBK 공식 보안프로그램 실행 환경을 먼저 확인하세요.")
+    if probe["status"] != "form_visible":
+        raise ParseError("조회 화면의 입력 구조를 확인하지 못했습니다.")
+    if probe["readonly_fields"]:
+        raise ConfigurationError("보안 입력기의 직접 키보드 입력 가능 여부가 확인되지 않았습니다.")
+    _select_date(driver, "inqy_sttg_ymd", start)
+    _select_date(driver, "inqy_eymd", end)
+    _choose_all_transactions(driver)
+    for label, value in (("account", credentials.account), ("password", credentials.password),
+                         ("birthday", credentials.birthday)):
+        _ensure_bank_page(driver)
+        field = _find_field(driver, FIELD_NAMES[label])
+        if field.get_attribute("readonly") is not None or not field.is_enabled():
+            raise ConfigurationError("보안 입력기를 자동 입력할 수 있는 상태가 아닙니다.")
+        field.click()
+        field.clear()
+        field.send_keys(value)
+    buttons = [e for e in driver.find_elements("link text", "조회") if e.is_displayed() and e.is_enabled()]
+    if len(buttons) != 1:
+        raise ParseError("조회 제출 버튼을 정확히 식별하지 못했습니다.")
+    try:
+        buttons[0].click()  # Exactly one authentication submission per invocation.
+        page = _read_result(driver, credentials, start, end, timeout)
+    except AuthenticationError:
+        raise
+    except Exception:
+        # An unfamiliar response may be an authentication failure. Do not send
+        # the same credentials again on tomorrow's timer until it is checked.
+        raise QueryUnconfirmed("조회 제출 이후 정상 결과를 확인하지 못했습니다. 원인을 확인하기 전 자동 재시도를 중단하세요.") from None
+    first = page
+    rows = list(page.transactions)
+    expected = page.total_count
+    if not rows and page.empty_confirmed and not page.has_more:
+        expected = 0 if expected is None else expected
+    if expected is None:
+        raise IncompleteResult("총 거래건수를 확인하지 못해 전체 수집 성공으로 저장하지 않습니다.")
+    pages_read = 1
+    while True:
+        if len(rows) == expected and not page.has_more:
+            break
+        if len(rows) >= expected:
+            raise IncompleteResult("총건수와 페이지 상태가 모순됩니다.")
+        if pages_read >= max_pages:
+            raise IncompleteResult("페이지 수 제한에 도달해 전체 수집을 완료하지 못했습니다.")
+        before = _signature(page)
+        _next_page(driver)
+        page = _read_result(driver, credentials, start, end, timeout, previous=before)
+        if page.total_count != expected:
+            raise IncompleteResult("조회 도중 총건수가 달라졌습니다. 다음 일정에 다시 조회합니다.")
+        rows.extend(page.transactions)
+        pages_read += 1
+    return validate_snapshot(Snapshot(alias=credentials.alias, start=start, end=end, observed_at=datetime.now(KST),
+                    transactions=tuple(replace(row, source_index=i) for i, row in enumerate(rows)),
+                    current_balance=first.current_balance, complete=True,
+                    empty_confirmed=first.empty_confirmed, expected_count=expected))
+
+
+def collect_snapshot(options: BrowserOptions, credentials: Credentials, start: date, end: date) -> Snapshot:
+    with open_browser(options) as driver:
+        return collect(driver, credentials, start, end, timeout=options.timeout, max_pages=options.max_pages)

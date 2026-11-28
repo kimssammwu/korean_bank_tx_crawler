@@ -3,6 +3,11 @@ include LICENSE
 include README.md
 
 include requirements.txt
+include pyproject.toml
+include pytest.ini
+recursive-include docs *.md
+recursive-include examples *.py
+recursive-include tests_offline *.py *.html *.md
 
 include simple_bank_korea/kb/assets/*
 include simple_bank_korea/hana/assets/account/*
